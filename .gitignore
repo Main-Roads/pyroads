@@ -22,3 +22,5 @@ dist/
 
 rust/_native/.github/
 rust/_native/uv.lock
+
+merge-segments-tool*
