@@ -4,6 +4,7 @@ from collections.abc import Hashable
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from pyroads._backend import announce_fallback
@@ -91,6 +92,83 @@ def _merge_cross_section_transitions(
     return transitions
 
 
+def _lexicographic_rank(keys: list[npt.NDArray[np.int64]]) -> npt.NDArray[np.int64]:
+    """Dense rank of rows ordered lexicographically by `keys` (first key is most significant)."""
+    count = len(keys[0])
+    order = np.lexsort(keys[::-1])
+    changed = np.zeros(count, dtype=bool)
+    for key in keys:
+        sorted_key = key[order]
+        changed[1:] |= sorted_key[1:] != sorted_key[:-1]
+    rank = np.empty(count, dtype=np.int64)
+    rank[order] = np.cumsum(changed)
+    return rank
+
+
+def _category_sort_keys(column: pd.Series) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Ascending and descending sort keys matching `sort_values` with missing values last."""
+    codes, uniques = pd.factorize(column, sort=True)
+    missing = codes < 0
+    ascending = np.where(missing, len(uniques), codes).astype(np.int64)
+    descending = np.where(missing, len(uniques), len(uniques) - 1 - codes).astype(np.int64)
+    return ascending, descending
+
+
+def _cross_sections_batch_numba(
+    measure_true: npt.NDArray[np.float64],
+    measure_slk: npt.NDArray[np.float64],
+    event_type: npt.NDArray[np.int64],
+    event_path: npt.NDArray[np.int64],
+    event_source: npt.NDArray[np.int64],
+    group_offsets: npt.NDArray[np.int64],
+) -> tuple[npt.NDArray[Any], ...]:
+    """Run the Numba kernel per group with the same contract as `_native.cross_sections_batch`."""
+    results: list[list[npt.NDArray[Any]]] = []
+    section_offset = 0
+    for start, end in zip(group_offsets[:-1], group_offsets[1:]):
+        if start == end:
+            continue
+        unique_paths, local_path = np.unique(event_path[start:end], return_inverse=True)
+        source_offset = int(event_source[start:end].min())
+        local_source = event_source[start:end] - source_offset
+        capacity = 2 * (end - start) + 16
+        while True:
+            outputs = [np.empty(capacity, dtype=dtype) for dtype in _CROSS_SECTION_DTYPES]
+            count = _cross_sections_numba(
+                measure_true[start:end],
+                measure_slk[start:end],
+                event_type[start:end],
+                local_path.astype(np.int64),
+                local_source.astype(np.int64),
+                *outputs,
+            )
+            if count <= capacity:
+                break
+            capacity = count
+        outputs = [output[:count] for output in outputs]
+        outputs[4] = unique_paths[outputs[4]]
+        outputs[5] = outputs[5] + source_offset
+        if count:
+            outputs[7] = outputs[7] + section_offset
+            section_offset = int(outputs[7][-1]) + 1
+        results.append(outputs)
+    if not results:
+        return tuple(np.empty(0, dtype=dtype) for dtype in _CROSS_SECTION_DTYPES)
+    return tuple(np.concatenate(parts) for parts in zip(*results))
+
+
+_CROSS_SECTION_DTYPES = (
+    np.float64, np.float64, np.float64, np.float64, np.int64, np.int64, np.float64, np.int64,
+)
+
+
+def _inferred(values: npt.NDArray[Any]) -> Any:
+    """Infer a column dtype the same way `pd.DataFrame(list_of_rows)` would."""
+    if values.dtype == object:
+        return pd.Series(values).infer_objects()
+    return values
+
+
 def cross_sections(
     segmentation: Any,
     group_categories: list[str],
@@ -111,7 +189,95 @@ def cross_sections(
     check_linear_index_is_ordered_and_disjoint(
         segmentation, measure_true, [*group_categories, *cross_section_categories]
     )
+    output_columns = pd.Index([
+        out_col_name_cross_section_number,
+        *group_categories,
+        *cross_section_categories,
+        *measure_true,
+        *measure_slk,
+        out_col_name_original_index,
+        out_col_name_overlap,
+    ])
+    if _rust_native is None:
+        if _cross_sections_numba is None:
+            return _cross_sections_python(
+                segmentation, group_categories, cross_section_categories, measure_slk, measure_true, output_columns
+            )
+        announce_fallback()
+        kernel: Any = _cross_sections_batch_numba
+    else:
+        kernel = _rust_native.cross_sections_batch
 
+    group_by = group_categories[0] if len(group_categories) == 1 else group_categories
+    group_codes = segmentation.groupby(group_by, sort=True).ngroup().fillna(-1).to_numpy(dtype=np.int64)
+    rows = np.flatnonzero(group_codes >= 0)
+    group_codes = group_codes[rows]
+    row_count = len(rows)
+
+    category_keys = [_category_sort_keys(segmentation[column].iloc[rows]) for column in cross_section_categories]
+    path_ascending = _lexicographic_rank([keys[0] for keys in category_keys])
+    path_descending = _lexicographic_rank([keys[1] for keys in category_keys])
+
+    # Ends sort before starts at the same measure; starts follow ascending
+    # category order and ends descending order, as in the original sweep.
+    event_row = np.concatenate([np.arange(row_count), np.arange(row_count)])
+    event_type = np.repeat(np.array([0, 1], dtype=np.int64), row_count)
+    event_measure_true = np.concatenate([
+        segmentation[measure_true[0]].to_numpy(dtype=np.float64)[rows],
+        segmentation[measure_true[1]].to_numpy(dtype=np.float64)[rows],
+    ])
+    event_measure_slk = np.concatenate([
+        segmentation[measure_slk[0]].to_numpy(dtype=np.float64)[rows],
+        segmentation[measure_slk[1]].to_numpy(dtype=np.float64)[rows],
+    ])
+    event_group = np.concatenate([group_codes, group_codes])
+    event_path_key = np.concatenate([path_ascending, path_descending])
+    order = np.lexsort((event_path_key, 1 - event_type, event_measure_true, event_group))
+
+    event_row = event_row[order]
+    event_type = event_type[order]
+    # Sources are numbered by the order of their start events.
+    row_source = np.empty(row_count, dtype=np.int64)
+    row_source[event_row[event_type == 0]] = np.arange(row_count, dtype=np.int64)
+    group_offsets = np.zeros(int(group_codes.max(initial=-1)) + 2, dtype=np.int64)
+    np.cumsum(2 * np.bincount(group_codes, minlength=len(group_offsets) - 1), out=group_offsets[1:])
+
+    outputs = kernel(
+        np.ascontiguousarray(event_measure_true[order]),
+        np.ascontiguousarray(event_measure_slk[order]),
+        np.ascontiguousarray(event_type),
+        np.ascontiguousarray(path_ascending[event_row]),
+        np.ascontiguousarray(row_source[event_row]),
+        group_offsets,
+    )
+    true_from, true_to, slk_from, slk_to, _path, source, overlap, section = (np.asarray(output) for output in outputs)
+    if len(section) == 0:
+        return pd.DataFrame([], columns=output_columns)
+
+    source_row = np.empty(row_count, dtype=np.int64)
+    source_row[row_source] = np.arange(row_count, dtype=np.int64)
+    output_rows = rows[source_row[source]]
+    columns: dict[Hashable, Any] = {out_col_name_cross_section_number: section}
+    for column in [*group_categories, *cross_section_categories]:
+        columns[column] = _inferred(segmentation[column].to_numpy()[output_rows])
+    columns[measure_true[0]] = true_from
+    columns[measure_true[1]] = true_to
+    columns[measure_slk[0]] = slk_from
+    columns[measure_slk[1]] = slk_to
+    columns[out_col_name_original_index] = _inferred(segmentation.index.to_numpy()[output_rows])
+    columns[out_col_name_overlap] = overlap
+    return pd.DataFrame(columns)
+
+
+def _cross_sections_python(
+    segmentation: Any,
+    group_categories: list[str],
+    cross_section_categories: list[str],
+    measure_slk: tuple[str, str],
+    measure_true: tuple[str, str],
+    output_columns: pd.Index,
+) -> pd.DataFrame:
+    """Reference implementation used when neither the Rust nor the Numba kernel is available."""
     output_rows = []
     group_by = group_categories[0] if len(group_categories) == 1 else group_categories
     for group_counter, (group_index, group) in enumerate(segmentation.groupby(group_by)):
@@ -130,72 +296,6 @@ def cross_sections(
         events[CN.event_measure_diff] = events[CN.event_measure_true] - events[CN.event_measure_true].shift(
             1, fill_value=events[CN.event_measure_true].iloc[0]
         )
-        if _rust_native is not None:
-            cross_sections_kernel = _rust_native.cross_sections
-        elif _cross_sections_numba is not None:
-            announce_fallback()
-            cross_sections_kernel = _cross_sections_numba
-        else:
-            cross_sections_kernel = None
-        if cross_sections_kernel is not None:
-            path_ids: dict[tuple[Hashable, ...], int] = {}
-            path_values: list[tuple[Hashable, ...]] = []
-            event_path = []
-            for category_path in events[cross_section_categories].itertuples(index=False, name=None):
-                category_path = tuple(category_path)
-                path_id = path_ids.setdefault(category_path, len(path_ids))
-                if path_id == len(path_values):
-                    path_values.append(category_path)
-                event_path.append(path_id)
-
-            source_ids: dict[Hashable, int] = {}
-            source_labels: list[Hashable] = []
-            for event_index, event_type in zip(events.index, events[CN.event_type]):
-                if event_type == "start" and event_index not in source_ids:
-                    source_ids[event_index] = len(source_labels)
-                    source_labels.append(event_index)
-            event_source = np.asarray([source_ids[event_index] for event_index in events.index], dtype=np.int64)
-            event_measure_true = events[CN.event_measure_true].to_numpy(dtype=np.float64)
-            event_measure_slk = events[CN.event_measure_slk].to_numpy(dtype=np.float64)
-            event_type = (events[CN.event_type].to_numpy() == "end").astype(np.int64)
-            event_path_array = np.asarray(event_path, dtype=np.int64)
-            # A source can contribute at most once per event interval, so
-            # events * sources is a safe one-pass output capacity. This avoids
-            # the previous count-then-fill Rust round trip.
-            output_capacity = max(1, len(events) * max(1, len(source_labels)))
-            outputs: list[Any] = [
-                np.empty(output_capacity, dtype=np.float64) for _ in range(4)
-            ]
-            outputs.extend(
-                [np.empty(output_capacity, dtype=np.int64) for _ in range(2)]
-            )
-            outputs.append(np.empty(output_capacity, dtype=np.float64))
-            outputs.append(np.empty(output_capacity, dtype=np.int64))
-            output_count = cross_sections_kernel(
-                event_measure_true,
-                event_measure_slk,
-                event_type,
-                event_path_array,
-                event_source,
-                *outputs,
-            )
-            outputs = [output[:output_count] for output in outputs]
-            group_index_list = [group_index] if not isinstance(group_index, tuple) else group_index
-            for row_index in range(output_count):
-                path = path_values[outputs[4][row_index]]
-                output_rows.append([
-                    group_counter,
-                    outputs[7][row_index],
-                    *group_index_list,
-                    *path,
-                    outputs[0][row_index],
-                    outputs[1][row_index],
-                    outputs[2][row_index],
-                    outputs[3][row_index],
-                    source_labels[outputs[5][row_index]],
-                    outputs[6][row_index],
-                ])
-            continue
         snapshots = _active_cross_section_snapshots(events, cross_section_categories)
         event_rows = [
             (*row, snapshot)
@@ -225,19 +325,8 @@ def cross_sections(
                         overlap,
                     ])
 
-    result: Any = pd.DataFrame(
-        output_rows,
-        columns=pd.Index([
-            CN.group_number,
-            out_col_name_cross_section_number,
-            *group_categories,
-            *cross_section_categories,
-            *measure_true,
-            *measure_slk,
-            out_col_name_original_index,
-            out_col_name_overlap,
-        ]),
-    )
+    out_col_name_cross_section_number = output_columns[0]
+    result: Any = pd.DataFrame(output_rows, columns=pd.Index([CN.group_number, *output_columns]))
     result.loc[:, out_col_name_cross_section_number] = (
         result.loc[:, out_col_name_cross_section_number]
         + result[[CN.group_number]].join(

@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
 
-use numpy::{
-    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyUntypedArrayMethods,
-};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use rayon::prelude::*;
@@ -560,159 +558,207 @@ fn overlay_events<'py>(
     ))
 }
 
-#[pyfunction]
-fn cross_sections(
-    event_measure_true: PyReadonlyArray1<'_, f64>,
-    event_measure_slk: PyReadonlyArray1<'_, f64>,
-    event_type: PyReadonlyArray1<'_, i64>,
-    event_path: PyReadonlyArray1<'_, i64>,
-    event_source: PyReadonlyArray1<'_, i64>,
-    mut output_true_from: PyReadwriteArray1<'_, f64>,
-    mut output_true_to: PyReadwriteArray1<'_, f64>,
-    mut output_slk_from: PyReadwriteArray1<'_, f64>,
-    mut output_slk_to: PyReadwriteArray1<'_, f64>,
-    mut output_path: PyReadwriteArray1<'_, i64>,
-    mut output_source: PyReadwriteArray1<'_, i64>,
-    mut output_overlap: PyReadwriteArray1<'_, f64>,
-    mut output_section: PyReadwriteArray1<'_, i64>,
-) -> PyResult<usize> {
-    let event_measure_true = event_measure_true.as_slice()?;
-    let event_measure_slk = event_measure_slk.as_slice()?;
-    let event_type = event_type.as_slice()?;
-    let event_path = event_path.as_slice()?;
-    let event_source = event_source.as_slice()?;
-    let event_count = event_measure_true.len();
-    if event_measure_slk.len() != event_count
-        || event_type.len() != event_count
-        || event_path.len() != event_count
-        || event_source.len() != event_count
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "cross-section event arrays must have matching lengths",
-        ));
+#[derive(Default)]
+struct CrossSectionRows {
+    true_from: Vec<f64>,
+    true_to: Vec<f64>,
+    slk_from: Vec<f64>,
+    slk_to: Vec<f64>,
+    path: Vec<i64>,
+    source: Vec<i64>,
+    overlap: Vec<f64>,
+    section: Vec<i64>,
+}
+
+impl CrossSectionRows {
+    fn append(&mut self, other: CrossSectionRows, section_offset: i64) {
+        self.true_from.extend(other.true_from);
+        self.true_to.extend(other.true_to);
+        self.slk_from.extend(other.slk_from);
+        self.slk_to.extend(other.slk_to);
+        self.path.extend(other.path);
+        self.source.extend(other.source);
+        self.overlap.extend(other.overlap);
+        self.section.extend(
+            other
+                .section
+                .into_iter()
+                .map(|section| section + section_offset),
+        );
+    }
+}
+
+/// Events of one or more groups, each group sorted by true measure.
+/// `event_type` is 0 for a start and 1 for an end.
+struct CrossSectionEvents<'a> {
+    measure_true: &'a [f64],
+    measure_slk: &'a [f64],
+    event_type: &'a [i64],
+    path: &'a [i64],
+    source: &'a [i64],
+}
+
+impl<'a> CrossSectionEvents<'a> {
+    fn validate(&self) -> Result<(), String> {
+        let count = self.measure_true.len();
+        if self.measure_slk.len() != count
+            || self.event_type.len() != count
+            || self.path.len() != count
+            || self.source.len() != count
+        {
+            return Err("cross-section event arrays must have matching lengths".to_string());
+        }
+        Ok(())
     }
 
-    let output_true_from = output_true_from.as_slice_mut()?;
-    let output_true_to = output_true_to.as_slice_mut()?;
-    let output_slk_from = output_slk_from.as_slice_mut()?;
-    let output_slk_to = output_slk_to.as_slice_mut()?;
-    let output_path = output_path.as_slice_mut()?;
-    let output_source = output_source.as_slice_mut()?;
-    let output_overlap = output_overlap.as_slice_mut()?;
-    let output_section = output_section.as_slice_mut()?;
-    let output_capacity = output_true_from.len();
-    if output_true_to.len() != output_capacity
-        || output_slk_from.len() != output_capacity
-        || output_slk_to.len() != output_capacity
-        || output_path.len() != output_capacity
-        || output_source.len() != output_capacity
-        || output_overlap.len() != output_capacity
-        || output_section.len() != output_capacity
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "cross-section output arrays must have matching lengths",
-        ));
+    fn slice(&self, start: usize, end: usize) -> CrossSectionEvents<'a> {
+        CrossSectionEvents {
+            measure_true: &self.measure_true[start..end],
+            measure_slk: &self.measure_slk[start..end],
+            event_type: &self.event_type[start..end],
+            path: &self.path[start..end],
+            source: &self.source[start..end],
+        }
     }
+}
 
-    let path_count = event_path
+struct CrossSectionSweep {
+    paths: Vec<i64>,
+    source_offset: i64,
+    source_path: Vec<usize>,
+    path_position: Vec<usize>,
+    overlap: Vec<f64>,
+    touched: Vec<usize>,
+}
+
+impl CrossSectionSweep {
+    /// Emit sources that overlapped the current section, ordered by the
+    /// position of their path in `section_paths` and then by source id.
+    fn emit(
+        &mut self,
+        rows: &mut CrossSectionRows,
+        section: i64,
+        measure_true: (f64, f64),
+        measure_slk: (f64, f64),
+    ) {
+        let (source_path, path_position) = (&self.source_path, &self.path_position);
+        self.touched
+            .sort_unstable_by_key(|&source| (path_position[source_path[source]], source));
+        for &source in &self.touched {
+            rows.true_from.push(measure_true.0);
+            rows.true_to.push(measure_true.1);
+            rows.slk_from.push(measure_slk.0);
+            rows.slk_to.push(measure_slk.1);
+            rows.path.push(self.paths[self.source_path[source]]);
+            rows.source.push(source as i64 + self.source_offset);
+            rows.overlap.push(self.overlap[source]);
+            rows.section.push(section);
+            self.overlap[source] = 0.0;
+        }
+        self.touched.clear();
+    }
+}
+
+/// Sweep one group and append its rows. Returns the number of sections emitted.
+/// Path and source ids may be any values; sources must span at most
+/// `event count` consecutive ids.
+fn cross_sections_group(
+    events: &CrossSectionEvents,
+    rows: &mut CrossSectionRows,
+) -> Result<i64, String> {
+    let event_count = events.measure_true.len();
+    if event_count == 0 {
+        return Ok(0);
+    }
+    let mut paths = events.path.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
+    let source_offset = *events.source.iter().min().unwrap_or(&0);
+    let source_span = events
+        .source
         .iter()
-        .copied()
-        .filter(|&path| path >= 0)
+        .map(|&source| (source - source_offset) as usize)
         .max()
-        .map_or(0, |path| path as usize + 1);
-    let mut active_source = vec![false; event_count];
-    let mut source_path = vec![-1_i64; event_count];
-    let mut source_previous = vec![-1_i64; event_count];
-    let mut source_next = vec![-1_i64; event_count];
+        .map_or(0, |span| span + 1);
+    if source_span > event_count {
+        return Err("cross-section source ids must be dense within each group".to_string());
+    }
+    let path_count = paths.len();
+    let mut sweep = CrossSectionSweep {
+        paths,
+        source_offset,
+        source_path: vec![0; source_span],
+        path_position: vec![0; path_count],
+        overlap: vec![0.0; source_span],
+        touched: Vec::new(),
+    };
+    let mut source_previous = vec![-1_i64; source_span];
+    let mut source_next = vec![-1_i64; source_span];
     let mut path_head = vec![-1_i64; path_count];
     let mut path_tail = vec![-1_i64; path_count];
-    let mut active_paths = vec![0_i64; path_count];
-    let mut active_path_count = 0;
-    let mut section_paths = vec![0_i64; path_count];
-    let mut section_path_count = 0;
-    let mut overlap = vec![0.0; event_count];
-    let mut output_count = 0;
+    let mut active_paths: Vec<usize> = Vec::with_capacity(path_count);
+    let mut section_paths: Vec<usize> = Vec::with_capacity(path_count);
     let mut section_number = 0_i64;
-    let mut section_true_from = 0.0;
-    let mut section_slk_from = 0.0;
-    let mut section_true_to = 0.0;
-    let mut section_slk_to = 0.0;
+    let mut section_true = (0.0, 0.0);
+    let mut section_slk = (0.0, 0.0);
 
     for event_index in 0..event_count {
-        if event_index > 0 {
-            let interval_true_from = event_measure_true[event_index - 1];
-            let interval_true_to = event_measure_true[event_index];
-            let interval_slk_from = event_measure_slk[event_index - 1];
-            let interval_slk_to = event_measure_slk[event_index];
-            if interval_true_to > interval_true_from
-                && interval_slk_to > interval_slk_from
-                && active_path_count > 0
-            {
-                let same_paths = section_path_count == active_path_count
-                    && (0..active_path_count)
-                        .all(|position| active_paths[position] == section_paths[position]);
-                if section_path_count == 0 || !same_paths {
-                    if section_path_count > 0 {
-                        for path_position in 0..section_path_count {
-                            let path = section_paths[path_position];
-                            for source in 0..event_count {
-                                if source_path[source] == path && overlap[source] > 0.0 {
-                                    if output_count < output_capacity {
-                                        output_true_from[output_count] = section_true_from;
-                                        output_true_to[output_count] = section_true_to;
-                                        output_slk_from[output_count] = section_slk_from;
-                                        output_slk_to[output_count] = section_slk_to;
-                                        output_path[output_count] = path;
-                                        output_source[output_count] = source as i64;
-                                        output_overlap[output_count] = overlap[source];
-                                        output_section[output_count] = section_number;
-                                    }
-                                    output_count += 1;
-                                }
-                            }
-                        }
+        if event_index > 0 && !active_paths.is_empty() {
+            let interval_true = (
+                events.measure_true[event_index - 1],
+                events.measure_true[event_index],
+            );
+            let interval_slk = (
+                events.measure_slk[event_index - 1],
+                events.measure_slk[event_index],
+            );
+            if interval_true.1 > interval_true.0 && interval_slk.1 > interval_slk.0 {
+                if section_paths.is_empty() || section_paths != active_paths {
+                    if !section_paths.is_empty() {
+                        sweep.emit(rows, section_number, section_true, section_slk);
                         section_number += 1;
                     }
-                    section_true_from = interval_true_from;
-                    section_slk_from = interval_slk_from;
-                    section_path_count = active_path_count;
-                    section_paths[..active_path_count]
-                        .copy_from_slice(&active_paths[..active_path_count]);
-                    overlap.fill(0.0);
+                    section_true.0 = interval_true.0;
+                    section_slk.0 = interval_slk.0;
+                    section_paths.clone_from(&active_paths);
+                    for (position, &path) in section_paths.iter().enumerate() {
+                        sweep.path_position[path] = position;
+                    }
                 }
-
-                section_true_to = interval_true_to;
-                section_slk_to = interval_slk_to;
-                for path_position in 0..active_path_count {
-                    let path = active_paths[path_position] as usize;
+                section_true.1 = interval_true.1;
+                section_slk.1 = interval_slk.1;
+                let length = interval_true.1 - interval_true.0;
+                for &path in &active_paths {
                     let mut source = path_head[path];
                     while source >= 0 {
-                        overlap[source as usize] += interval_true_to - interval_true_from;
-                        source = source_next[source as usize];
+                        let source_index = source as usize;
+                        if sweep.overlap[source_index] == 0.0 {
+                            sweep.touched.push(source_index);
+                        }
+                        sweep.overlap[source_index] += length;
+                        source = source_next[source_index];
                     }
                 }
             }
         }
 
-        let path = event_path[event_index] as usize;
-        let source = event_source[event_index] as usize;
-        source_path[source] = path as i64;
-        if event_type[event_index] == 0 {
-            active_source[source] = true;
+        let path = sweep
+            .paths
+            .binary_search(&events.path[event_index])
+            .unwrap_or_default();
+        let source = (events.source[event_index] - source_offset) as usize;
+        sweep.source_path[source] = path;
+        if events.event_type[event_index] == 0 {
             source_previous[source] = path_tail[path];
             source_next[source] = -1;
             if path_tail[path] >= 0 {
                 source_next[path_tail[path] as usize] = source as i64;
             } else {
                 path_head[path] = source as i64;
+                active_paths.push(path);
             }
             path_tail[path] = source as i64;
-            if path_head[path] == source as i64 {
-                active_paths[active_path_count] = path as i64;
-                active_path_count += 1;
-            }
         } else {
-            active_source[source] = false;
             let previous_source = source_previous[source];
             let next_source = source_next[source];
             if previous_source >= 0 {
@@ -726,38 +772,92 @@ fn cross_sections(
                 path_tail[path] = previous_source;
             }
             if path_head[path] < 0 {
-                if let Some(path_position) = active_paths[..active_path_count]
-                    .iter()
-                    .position(|&active_path| active_path == path as i64)
-                {
-                    active_paths.copy_within(path_position + 1..active_path_count, path_position);
-                    active_path_count -= 1;
+                if let Some(position) = active_paths.iter().position(|&active| active == path) {
+                    active_paths.remove(position);
                 }
             }
         }
     }
 
-    if section_path_count > 0 {
-        for path_position in 0..section_path_count {
-            let path = section_paths[path_position];
-            for source in 0..event_count {
-                if source_path[source] == path && overlap[source] > 0.0 {
-                    if output_count < output_capacity {
-                        output_true_from[output_count] = section_true_from;
-                        output_true_to[output_count] = section_true_to;
-                        output_slk_from[output_count] = section_slk_from;
-                        output_slk_to[output_count] = section_slk_to;
-                        output_path[output_count] = path;
-                        output_source[output_count] = source as i64;
-                        output_overlap[output_count] = overlap[source];
-                        output_section[output_count] = section_number;
-                    }
-                    output_count += 1;
-                }
-            }
-        }
+    if section_paths.is_empty() {
+        return Ok(0);
     }
-    Ok(output_count)
+    sweep.emit(rows, section_number, section_true, section_slk);
+    Ok(section_number + 1)
+}
+
+/// Sweep every group in one call, releasing the GIL. Section numbers run
+/// consecutively across groups. Returns
+/// `(true_from, true_to, slk_from, slk_to, path, source, overlap, section)`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn cross_sections_batch<'py>(
+    py: Python<'py>,
+    event_measure_true: PyReadonlyArray1<'py, f64>,
+    event_measure_slk: PyReadonlyArray1<'py, f64>,
+    event_type: PyReadonlyArray1<'py, i64>,
+    event_path: PyReadonlyArray1<'py, i64>,
+    event_source: PyReadonlyArray1<'py, i64>,
+    group_offsets: PyReadonlyArray1<'py, i64>,
+) -> PyResult<(
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+)> {
+    let events = CrossSectionEvents {
+        measure_true: event_measure_true.as_slice()?,
+        measure_slk: event_measure_slk.as_slice()?,
+        event_type: event_type.as_slice()?,
+        path: event_path.as_slice()?,
+        source: event_source.as_slice()?,
+    };
+    events
+        .validate()
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let offsets = to_offsets("group_offsets", group_offsets.as_slice()?)?;
+    check_offsets("group_offsets", &offsets, events.measure_true.len())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let rows = py
+        .detach(|| cross_sections_run(&events, &offsets))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    Ok((
+        PyArray1::from_vec(py, rows.true_from).unbind(),
+        PyArray1::from_vec(py, rows.true_to).unbind(),
+        PyArray1::from_vec(py, rows.slk_from).unbind(),
+        PyArray1::from_vec(py, rows.slk_to).unbind(),
+        PyArray1::from_vec(py, rows.path).unbind(),
+        PyArray1::from_vec(py, rows.source).unbind(),
+        PyArray1::from_vec(py, rows.overlap).unbind(),
+        PyArray1::from_vec(py, rows.section).unbind(),
+    ))
+}
+
+fn cross_sections_run(
+    events: &CrossSectionEvents,
+    offsets: &[usize],
+) -> Result<CrossSectionRows, String> {
+    let groups = offsets.len().saturating_sub(1);
+    let parallel = groups > 1 && events.measure_true.len() >= PARALLEL_MIN_ITEMS;
+    let results = collect_indexed(groups, parallel, |group| {
+        let mut rows = CrossSectionRows::default();
+        let group_events = events.slice(offsets[group], offsets[group + 1]);
+        cross_sections_group(&group_events, &mut rows).map(|sections| (rows, sections))
+    });
+    let mut combined = CrossSectionRows::default();
+    let mut section_offset = 0;
+    for result in results {
+        let (rows, sections) = result?;
+        combined.append(rows, section_offset);
+        section_offset += sections;
+    }
+    Ok(combined)
 }
 
 fn find_overlaps(
@@ -2094,7 +2194,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(longest_overlap_positions, m)?)?;
     m.add_function(wrap_pyfunction!(longest_overlap_positions_parallel, m)?)?;
     m.add_function(wrap_pyfunction!(overlay_events, m)?)?;
-    m.add_function(wrap_pyfunction!(cross_sections, m)?)?;
+    m.add_function(wrap_pyfunction!(cross_sections_batch, m)?)?;
     Ok(())
 }
 
@@ -2168,6 +2268,40 @@ mod tests {
         assert_eq!(numeric[3], 4.0);
         assert!(numeric[4].is_nan() && numeric[5].is_nan());
         assert_eq!(categorical, vec![0, 1, -1]);
+    }
+
+    #[test]
+    fn cross_sections_emit_sections_in_path_order() {
+        // Group 0: path 7 covers [0, 10], path 3 covers [5, 15].
+        // Group 1: path 7 covers [0, 2].
+        let measure = vec![0.0, 5.0, 10.0, 15.0, 0.0, 2.0];
+        let events = CrossSectionEvents {
+            measure_true: &measure,
+            measure_slk: &measure,
+            event_type: &[0, 0, 1, 1, 0, 1],
+            path: &[7, 3, 7, 3, 7, 7],
+            source: &[0, 1, 0, 1, 2, 2],
+        };
+        let rows = cross_sections_run(&events, &[0, 4, 6]).unwrap();
+        assert_eq!(rows.section, vec![0, 1, 1, 2, 3]);
+        assert_eq!(rows.path, vec![7, 7, 3, 3, 7]);
+        assert_eq!(rows.source, vec![0, 0, 1, 1, 2]);
+        assert_eq!(rows.overlap, vec![5.0, 5.0, 5.0, 5.0, 2.0]);
+        assert_eq!(rows.true_from, vec![0.0, 5.0, 5.0, 10.0, 0.0]);
+        assert_eq!(rows.true_to, vec![5.0, 10.0, 10.0, 15.0, 2.0]);
+    }
+
+    #[test]
+    fn cross_sections_reject_sparse_sources() {
+        let measure = vec![0.0, 1.0];
+        let events = CrossSectionEvents {
+            measure_true: &measure,
+            measure_slk: &measure,
+            event_type: &[0, 1],
+            path: &[0, 0],
+            source: &[0, 5],
+        };
+        assert!(cross_sections_run(&events, &[0, 2]).is_err());
     }
 
     #[test]
