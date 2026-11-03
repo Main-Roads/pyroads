@@ -8,20 +8,39 @@ except ImportError:
     _rust_native = None
 
 
-def linspace_steps_batch(
-        measure_from: np.ndarray,
-        measure_to: np.ndarray,
-        multiples: float,
-        minimum_length: float = 0.0,
-    ) -> list[np.ndarray]:
-    """Expand independent intervals, using the native batch path when enabled."""
+def _check_ranges(measure_from: np.ndarray, measure_to: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     measure_from = np.asarray(measure_from, dtype=np.float64)
     measure_to = np.asarray(measure_to, dtype=np.float64)
     if measure_from.shape != measure_to.shape:
         raise ValueError("measure_from and measure_to must have matching lengths")
     if np.any(measure_from > measure_to):
         raise ValueError("measure from must be less than measure to")
+    return measure_from, measure_to
 
+
+def _flatten(parts: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    offsets = np.zeros(len(parts) + 1, dtype=np.int64)
+    np.cumsum([len(part) for part in parts], out=offsets[1:])
+    values = np.concatenate(parts).astype(np.float64) if parts else np.empty(0, dtype=np.float64)
+    return values, offsets
+
+
+def _split(values: np.ndarray, offsets: np.ndarray) -> list[np.ndarray]:
+    return [values[start:end] for start, end in zip(offsets[:-1], offsets[1:])]
+
+
+def linspace_steps_flat(
+        measure_from: np.ndarray,
+        measure_to: np.ndarray,
+        multiples: float,
+        minimum_length: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+    """Expand independent intervals like :func:`linspace_steps`.
+
+    Returns ``(values, offsets)``: the steps of interval ``i`` are
+    ``values[offsets[i]:offsets[i + 1]]``.
+    """
+    measure_from, measure_to = _check_ranges(measure_from, measure_to)
     if _rust_native is not None:
         values, offsets = _rust_native.linspace_steps_batch(
             np.ascontiguousarray(measure_from),
@@ -29,29 +48,32 @@ def linspace_steps_batch(
             np.full(measure_from.shape, multiples, dtype=np.float64),
             np.full(measure_from.shape, minimum_length, dtype=np.float64),
         )
-        values = np.asarray(values)
-        offsets = np.asarray(offsets)
-        return [values[start:end] for start, end in zip(offsets[:-1], offsets[1:])]
+        return np.asarray(values), np.asarray(offsets, dtype=np.int64)
 
     announce_fallback()
-    return [
+    return _flatten([
         linspace_steps(start, end, multiples, minimum_length)
         for start, end in zip(measure_from, measure_to)
-    ]
+    ])
 
 
-def fixed_segment_boundaries_batch(
+def linspace_steps_batch(
+        measure_from: np.ndarray,
+        measure_to: np.ndarray,
+        multiples: float,
+        minimum_length: float = 0.0,
+    ) -> list[np.ndarray]:
+    """Expand independent intervals, using the native batch path when enabled."""
+    return _split(*linspace_steps_flat(measure_from, measure_to, multiples, minimum_length))
+
+
+def fixed_segment_boundaries_flat(
         measure_from: np.ndarray,
         measure_to: np.ndarray,
         segment_length: float,
-    ) -> list[np.ndarray]:
-    """Return fixed-size interval boundaries for independent numeric ranges."""
-    measure_from = np.asarray(measure_from, dtype=np.float64)
-    measure_to = np.asarray(measure_to, dtype=np.float64)
-    if measure_from.shape != measure_to.shape:
-        raise ValueError("measure_from and measure_to must have matching lengths")
-    if np.any(measure_from > measure_to):
-        raise ValueError("measure from must be less than measure to")
+    ) -> tuple[np.ndarray, np.ndarray]:
+    """Return fixed-size interval boundaries as ``(values, offsets)``, like :func:`linspace_steps_flat`."""
+    measure_from, measure_to = _check_ranges(measure_from, measure_to)
     if segment_length <= 0:
         raise ValueError("segment_length must be positive")
 
@@ -61,15 +83,22 @@ def fixed_segment_boundaries_batch(
             np.ascontiguousarray(measure_to),
             segment_length,
         )
-        values = np.asarray(values)
-        offsets = np.asarray(offsets)
-        return [values[start:end] for start, end in zip(offsets[:-1], offsets[1:])]
+        return np.asarray(values), np.asarray(offsets, dtype=np.int64)
 
     announce_fallback()
-    return [
+    return _flatten([
         np.r_[start + np.arange(np.ceil((end - start) / segment_length)) * segment_length, end]
         for start, end in zip(measure_from, measure_to)
-    ]
+    ])
+
+
+def fixed_segment_boundaries_batch(
+        measure_from: np.ndarray,
+        measure_to: np.ndarray,
+        segment_length: float,
+    ) -> list[np.ndarray]:
+    """Return fixed-size interval boundaries for independent numeric ranges."""
+    return _split(*fixed_segment_boundaries_flat(measure_from, measure_to, segment_length))
 
 
 def linspace_steps(measure_from: float, measure_to: float, multiples: float, minimum_length:float=0.0) -> np.ndarray:

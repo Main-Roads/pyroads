@@ -2,8 +2,8 @@ from typing import Any, List, Tuple
 import pandas
 import numpy as np
 from .by_category import segment_by_categories_and_slk_true_discontinuities
-from ._kernels import longest_overlap_positions_batch
-from .linspace_steps import linspace_steps_batch
+from ._kernels import longest_overlap_positions_grouped
+from .linspace_steps import linspace_steps_flat
 
 def split_rows_by_category_to_max_segment_length(
     data:Any,
@@ -74,115 +74,63 @@ def split_rows_by_category_to_max_segment_length(
         })
     )
 
-    expansion_rows = list(new_index_summary.itertuples(index=True))
-    expansion_from = np.array([
-        row[1] if row[1] - row[2] == row[3] - row[4] else row[3]
-        for row in expansion_rows
-    ], dtype=np.float64)
-    expansion_to = np.array([
-        row[2] if row[1] - row[2] == row[3] - row[4] else row[4]
-        for row in expansion_rows
-    ], dtype=np.float64)
-    expanded_measure = linspace_steps_batch(
-        measure_from=expansion_from,
-        measure_to=expansion_to,
+    summary_columns = [new_index_summary.iloc[:, position].to_numpy() for position in range(6)]
+    slk_from, slk_to, true_from, true_to = (
+        np.asarray(column, dtype=np.float64) for column in summary_columns[:4]
+    )
+    sorted_index_from, sorted_index_to = summary_columns[4:]
+    # If the slk spacing is the same as the true spacing, the SLKs land on
+    # round multiples of the spacing; otherwise the true measures do.
+    use_slk = (slk_from - slk_to) == (true_from - true_to)
+    steps, step_offsets = linspace_steps_flat(
+        measure_from=np.where(use_slk, slk_from, true_from),
+        measure_to=np.where(use_slk, slk_to, true_to),
         multiples=max_segment_length,
         minimum_length=min_segment_length,
     )
 
-    # create lists to hold the new data in chunks
-    sub_results_slk_true = []
-    sub_results_min_max_original_index = []
-    sub_results_indexes = [[] for _ in range(len(categories)+1)]
+    # Expand each summary row into one output row per step interval
+    # (like `DataFrame.reindex` with `Index.repeat`).
+    counts = np.maximum(np.diff(step_offsets) - 1, 0)
+    row = np.repeat(np.arange(len(counts)), counts)
+    first_step = np.repeat(step_offsets[:-1] - (np.cumsum(counts) - counts), counts) + np.arange(counts.sum())
+    use_slk = ((slk_to - slk_from) == (true_to - true_from))[row]
+    slk_from, slk_to, true_from, true_to = slk_from[row], slk_to[row], true_from[row], true_to[row]
 
-    # stretch index;
-    # The following logic is similar to a pandas.DataFrame.reindex() call with an Index.repeat()
-    for row, new_steps in zip(expansion_rows, expanded_measure):
-        (
-            index,
-            slk_from,
-            slk_to,
-            true_from,
-            true_to,
-            sorted_index_from,
-            sorted_index_to,
-        ) = row
+    def rescale(step, from_a, to_a, from_b, to_b):
+        return np.round((step - from_a) / (to_a - from_a) * (to_b - from_b) + from_b, 3)
 
-        if(slk_to-slk_from == true_to-true_from):
-            # if the slk spacing is the same as true spacing we can make the SLK's land on nice round multiples of the spacing
-            new_slks = new_steps
+    measures = []
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for step in (steps[first_step], steps[first_step + 1]):
+            measures.append((
+                np.where(use_slk, step, rescale(step, true_from, true_to, slk_from, slk_to)),
+                np.where(use_slk, rescale(step, slk_from, slk_to, true_from, true_to), step),
+            ))
+    (new_slk_from, new_true_from), (new_slk_to, new_true_to) = measures
 
-            new_trues = np.round(
-                (new_slks - slk_from)
-                / (slk_to   - slk_from)
-                * (true_to  - true_from)
-                +  true_from,
-                3
-            )
-        else:
-            new_trues = new_steps
-
-            new_slks = np.round(
-                (new_trues - true_from)
-                / (true_to  - true_from)
-                * (slk_to   - slk_from)
-                +  slk_from,
-                3
-            )
-
-        sub_results_slk_true.append(
-            np.array([
-                    new_slks [ :-1],
-                    new_slks [1:  ],
-                    new_trues[ :-1],
-                    new_trues[1:  ],
-                ])
-        )
-
-        # collect these original index columns separately
-        # so that when they are added to the dataframe they don't
-        # get converted to floats
-        # max rows allowed by u4; 4,294,967,295
-        sub_results_min_max_original_index.append(
-            np.array([
-                np.full(len(new_slks)-1, sorted_index_from, dtype= "u4"),
-                np.full(len(new_slks)-1, sorted_index_to,   dtype= "u4"),
-            ])
-        )
-
-        # we have to collect each level of the index separately
-        # otherwise numpy will coerce them all to a single type, normally a string.
-        for sub_index, sub_results_index in zip(index, sub_results_indexes):
-            sub_results_index.append(
-                np.repeat(sub_index, len(new_slks)-1)
-            )
-
-    # stack up the columns collected in the for-loop
-    sub_results_indexes = [
-        np.concatenate(sub_results_index) for sub_results_index in sub_results_indexes
+    # Build each index level separately so numpy does not coerce them all to
+    # one type. Levels go through Python scalars, as earlier versions did.
+    index_levels = [
+        np.repeat(np.asarray(new_index_summary.index.get_level_values(level).tolist()), counts)
+        for level in range(new_index_summary.index.nlevels)
     ]
-    
-    sub_results_slk_true = np.concatenate(sub_results_slk_true, axis=1)
-    
-
 
     # build the result dataframe
     # contains index / columns that look like
     # (*categories, segment_index) / (slk_from, slk_to, true_from, true_to)
     result = pandas.DataFrame(
-        sub_results_slk_true.transpose(),
+        np.column_stack([new_slk_from, new_slk_to, new_true_from, new_true_to]),
         index=pandas.MultiIndex.from_arrays(
-            arrays = sub_results_indexes,
+            arrays = index_levels,
             names  = [*categories, "segment_index"]
         ),
         columns    = pandas.Index([*measure_slk, *measure_true]),
     )
-    # afterwards add two more columns (cant be built into the call above otherwise dtypes will be forced to match sub_results_slk_true)
-    result["__sorted_index_from"], result["__sorted_index_to"  ] = np.concatenate(
-        sub_results_min_max_original_index,
-        axis=1
-    )
-    
+    # Original row positions (u4 allows up to 4,294,967,295 rows) are added
+    # separately so they are not converted to floats.
+    result["__sorted_index_from"] = np.repeat(sorted_index_from, counts).astype("u4")
+    result["__sorted_index_to"] = np.repeat(sorted_index_to, counts).astype("u4")
 
     # NOTE: `segment_index` created above is like the "network_element" field in the imaginary geometry table.
     #        Perhaps it should be renamed "chunk index" or "group index" or "segment_grouping_id"?
@@ -200,7 +148,8 @@ def split_rows_by_category_to_max_segment_length(
     )
     
     # get a list of column names that are not part of the index we built
-    value_columns = list(set(data.columns) - {*categories, *measure_slk, *measure_true})
+    index_columns = {*categories, *measure_slk, *measure_true}
+    value_columns = [column for column in data.columns if column not in index_columns]
 
     result: Any = (
         result
@@ -261,7 +210,6 @@ def _recombine_segmentation_index(
 
     group_boundaries = np.flatnonzero(group_values[1:] != group_values[:-1]) + 1
     group_starts = np.r_[0, group_boundaries]
-    group_ends = np.r_[group_boundaries, len(group_values)]
     selected_positions = np.full(len(segmentation), -1, dtype=np.int64)
 
     output_from = segmentation[measure[0]].to_numpy(dtype=np.float64)
@@ -269,21 +217,19 @@ def _recombine_segmentation_index(
     source_from_all = original_data[measure[0]].to_numpy(dtype=np.float64)
     source_to_all = original_data[measure[1]].to_numpy(dtype=np.float64)
 
-    group_ranges = []
-    overlap_groups = []
-    for group_start, group_end in zip(group_starts, group_ends):
-        source_start = int(segmentation.iloc[group_start][grouping_range[0]])
-        source_end = int(segmentation.iloc[group_start][grouping_range[1]]) + 1
-        group_ranges.append((group_start, group_end, source_start))
-        overlap_groups.append((
-            output_from[group_start:group_end],
-            output_to[group_start:group_end],
-            source_from_all[source_start:source_end],
-            source_to_all[source_start:source_end],
-        ))
-    overlap_results = longest_overlap_positions_batch(overlap_groups)
-    for (group_start, group_end, source_start), positions in zip(group_ranges, overlap_results):
-        selected_positions[group_start:group_end] = positions + source_start
+    # Clamp like slicing would, since ranges may run past the last row.
+    source_count = len(source_from_all)
+    source_starts = np.clip(segmentation[grouping_range[0]].to_numpy()[group_starts].astype(np.int64), 0, source_count)
+    source_ends = np.clip(segmentation[grouping_range[1]].to_numpy()[group_starts].astype(np.int64) + 1, source_starts, source_count)
+    selected_positions[:] = longest_overlap_positions_grouped(
+        output_from,
+        output_to,
+        np.r_[group_starts, len(group_values)].astype(np.int64),
+        source_from_all,
+        source_to_all,
+        source_starts,
+        source_ends,
+    )
 
     source_labels = original_data.index.to_numpy()
     if np.any(selected_positions < 0):

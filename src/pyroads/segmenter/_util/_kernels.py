@@ -88,16 +88,41 @@ def longest_overlap_positions(
     return positions
 
 
-def longest_overlap_positions_batch(groups: list[tuple[npt.NDArray[np.float64], ...]]) -> list[npt.NDArray[np.int64]]:
-    """Select longest overlaps for independent groups in one native call."""
+def longest_overlap_positions_grouped(
+    output_from: npt.NDArray[np.float64],
+    output_to: npt.NDArray[np.float64],
+    output_offsets: npt.NDArray[np.int64],
+    source_from: npt.NDArray[np.float64],
+    source_to: npt.NDArray[np.float64],
+    source_starts: npt.NDArray[np.int64],
+    source_ends: npt.NDArray[np.int64],
+) -> npt.NDArray[np.int64]:
+    """Select longest overlaps for many groups in one call.
+
+    Group ``g`` matches outputs ``output_offsets[g]:output_offsets[g + 1]``
+    against sources ``source_starts[g]:source_ends[g]``. Returns absolute
+    source positions, or -1 where nothing overlaps.
+    """
     if _rust_native is not None:
-        native_groups = [
-            tuple(np.ascontiguousarray(array, dtype=np.float64) for array in group)
-            for group in groups
-        ]
-        return _rust_native.longest_overlap_positions_parallel(native_groups)
+        return np.asarray(_rust_native.longest_overlap_positions_grouped(
+            np.ascontiguousarray(output_from, dtype=np.float64),
+            np.ascontiguousarray(output_to, dtype=np.float64),
+            np.ascontiguousarray(output_offsets, dtype=np.int64),
+            np.ascontiguousarray(source_from, dtype=np.float64),
+            np.ascontiguousarray(source_to, dtype=np.float64),
+            np.ascontiguousarray(source_starts, dtype=np.int64),
+            np.ascontiguousarray(source_ends, dtype=np.int64),
+        ))
     announce_fallback()
-    return [longest_overlap_positions(*group) for group in groups]
+    positions = np.full(len(output_from), -1, dtype=np.int64)
+    for group, (start, end) in enumerate(zip(output_offsets[:-1], output_offsets[1:])):
+        source_start, source_end = int(source_starts[group]), int(source_ends[group])
+        found = longest_overlap_positions(
+            output_from[start:end], output_to[start:end],
+            source_from[source_start:source_end], source_to[source_start:source_end],
+        )
+        positions[start:end] = np.where(found >= 0, found + source_start, -1)
+    return positions
 
 
 if njit is not None:

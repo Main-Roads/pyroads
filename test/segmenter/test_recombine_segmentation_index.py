@@ -69,3 +69,50 @@ def test_recombine_segmentation_index():
         check_like=False # ignore column and row order
     )
 
+
+
+def test_recombine_segmentation_index_leaves_unmatched_rows_empty():
+    import numpy as np
+    from pyroads.segmenter._util.split_rows_by_category_to_max_measure_length import _recombine_segmentation_index
+
+    original_data = pd.DataFrame({"from": [0, 15, 35], "to": [15, 30, 50]}, index=["a", "b", "c"])
+    segmentation = pd.DataFrame({
+        "from": [0, 35, 50],
+        "to": [15, 50, 50],
+        "segment_index": [1, 2, 2],
+        "index_from": [0, 2, 2],
+        "index_to": [1, 2, 2],
+    })
+    result = _recombine_segmentation_index(
+        segmentation=segmentation,
+        original_data=original_data,
+        measure=("from", "to"),
+        grouping_id="segment_index",
+        grouping_range=("index_from", "index_to"),
+    )
+    # The zero-length row overlaps nothing; it used to get the label of the
+    # row before its group ("b").
+    assert result.tolist()[:2] == ["a", "c"]
+    assert result.isna().tolist() == [False, False, True]
+    assert np.all(result.index == segmentation.index)
+
+
+def test_longest_overlap_positions_grouped_fallback_matches_native(monkeypatch):
+    import numpy as np
+    import pytest
+    from pyroads.segmenter._util import _kernels
+
+    if _kernels._rust_native is None:
+        pytest.skip("needs the Rust kernel")
+    rng = np.random.default_rng(0)
+    source_from = np.sort(rng.uniform(0, 100, 300))
+    source_to = source_from + rng.uniform(0.01, 1, 300)
+    output_from = np.sort(rng.uniform(0, 100, 500))
+    output_to = output_from + rng.uniform(0, 1, 500)
+    arguments = (
+        output_from, output_to, np.array([0, 200, 200, 500]),
+        source_from, source_to, np.array([0, 50, 100]), np.array([150, 50, 300]),
+    )
+    native = _kernels.longest_overlap_positions_grouped(*arguments)
+    monkeypatch.setattr(_kernels, "_rust_native", None)
+    np.testing.assert_array_equal(_kernels.longest_overlap_positions_grouped(*arguments), native)

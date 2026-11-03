@@ -427,49 +427,76 @@ fn longest_overlap_positions<'py>(
     Ok(PyArray1::from_vec(py, positions).unbind())
 }
 
+/// Longest-overlap search for many groups in one call. Group `g` matches
+/// outputs `output_offsets[g]..output_offsets[g + 1]` against source rows
+/// `source_starts[g]..source_ends[g]`. Returns absolute source positions, or
+/// -1 where nothing overlaps.
 #[pyfunction]
-fn longest_overlap_positions_parallel<'py>(
+#[allow(clippy::too_many_arguments)]
+fn longest_overlap_positions_grouped<'py>(
     py: Python<'py>,
-    groups: &Bound<'py, PyList>,
-) -> PyResult<Vec<Py<PyArray1<i64>>>> {
-    let owned_groups: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = groups
-        .iter()
-        .map(|group| {
-            let tuple = group.cast::<PyTuple>()?;
-            if tuple.len() != 4 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "each overlap group must contain four arrays",
-                ));
-            }
-            let output_from = tuple.get_item(0)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let output_to = tuple.get_item(1)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let source_from = tuple.get_item(2)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let source_to = tuple.get_item(3)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let output_from = output_from.as_slice()?.to_vec();
-            let output_to = output_to.as_slice()?.to_vec();
-            let source_from = source_from.as_slice()?.to_vec();
-            let source_to = source_to.as_slice()?.to_vec();
-            if output_from.len() != output_to.len() || source_from.len() != source_to.len() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "interval start and end arrays must have matching lengths",
-                ));
-            }
-            Ok((output_from, output_to, source_from, source_to))
-        })
-        .collect::<PyResult<_>>()?;
+    output_from: PyReadonlyArray1<'py, f64>,
+    output_to: PyReadonlyArray1<'py, f64>,
+    output_offsets: PyReadonlyArray1<'py, i64>,
+    source_from: PyReadonlyArray1<'py, f64>,
+    source_to: PyReadonlyArray1<'py, f64>,
+    source_starts: PyReadonlyArray1<'py, i64>,
+    source_ends: PyReadonlyArray1<'py, i64>,
+) -> PyResult<Py<PyArray1<i64>>> {
+    let output_from = output_from.as_slice()?;
+    let output_to = output_to.as_slice()?;
+    let source_from = source_from.as_slice()?;
+    let source_to = source_to.as_slice()?;
+    if output_from.len() != output_to.len() || source_from.len() != source_to.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "interval start and end arrays must have matching lengths",
+        ));
+    }
+    let output_offsets = to_offsets("output_offsets", output_offsets.as_slice()?)?;
+    check_offsets("output_offsets", &output_offsets, output_from.len())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let source_starts = to_offsets("source_starts", source_starts.as_slice()?)?;
+    let source_ends = to_offsets("source_ends", source_ends.as_slice()?)?;
+    let groups = output_offsets.len() - 1;
+    if source_starts.len() != groups
+        || source_ends.len() != groups
+        || source_starts
+            .iter()
+            .zip(&source_ends)
+            .any(|(&start, &end)| start > end || end > source_from.len())
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "source ranges must match the groups and lie within the source arrays",
+        ));
+    }
 
-    let results = py.detach(|| {
-        owned_groups
-            .par_iter()
-            .map(|(output_from, output_to, source_from, source_to)| {
-                longest_overlap_positions_impl(output_from, output_to, source_from, source_to)
-            })
-            .collect::<Vec<_>>()
+    let mut positions = vec![-1_i64; output_from.len()];
+    py.detach(|| {
+        let chunks = split_by_offsets(&mut positions, &output_offsets, 1);
+        let work = |(group, chunk): (usize, &mut [i64])| {
+            let (start, end) = (output_offsets[group], output_offsets[group + 1]);
+            let (source_start, source_end) = (source_starts[group], source_ends[group]);
+            let found = longest_overlap_positions_impl(
+                &output_from[start..end],
+                &output_to[start..end],
+                &source_from[source_start..source_end],
+                &source_to[source_start..source_end],
+            );
+            for (slot, position) in chunk.iter_mut().zip(found) {
+                *slot = if position < 0 {
+                    -1
+                } else {
+                    position + source_start as i64
+                };
+            }
+        };
+        if groups > 1 && output_from.len() >= PARALLEL_MIN_ITEMS {
+            chunks.into_par_iter().enumerate().for_each(work);
+        } else {
+            chunks.into_iter().enumerate().for_each(work);
+        }
     });
-    Ok(results
-        .into_iter()
-        .map(|positions| PyArray1::from_vec(py, positions).unbind())
-        .collect())
+    Ok(PyArray1::from_vec(py, positions).unbind())
 }
 
 #[pyfunction]
@@ -2267,7 +2294,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cumulative_p, m)?)?;
     m.add_function(wrap_pyfunction!(cumulative_q, m)?)?;
     m.add_function(wrap_pyfunction!(longest_overlap_positions, m)?)?;
-    m.add_function(wrap_pyfunction!(longest_overlap_positions_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(longest_overlap_positions_grouped, m)?)?;
     m.add_function(wrap_pyfunction!(overlay_events, m)?)?;
     m.add_function(wrap_pyfunction!(cross_sections_batch, m)?)?;
     Ok(())
