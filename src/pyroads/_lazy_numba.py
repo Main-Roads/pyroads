@@ -48,7 +48,7 @@ class LazyNumba:
 
                 module = sys.modules[self._module_name]
                 if hasattr(module, "prange"):
-                    module.prange = numba.prange
+                    setattr(module, "prange", numba.prange)
                 dispatchers = {
                     function.__name__: numba.njit(**options)(function)
                     for function, options in self._functions

@@ -65,11 +65,12 @@ def _run_starts(frame: pd.DataFrame, join_left: List[str]) -> Any:
             starts[1:] |= values[1:] != values[:-1]
             continue
         values = series.to_numpy()
+        changed: Any = None
         try:
             changed = values[1:] != values[:-1]
         except TypeError:
-            changed = None
-        if not isinstance(changed, np.ndarray) or changed.dtype != np.bool_:
+            pass
+        if not (isinstance(changed, np.ndarray) and changed.dtype == np.bool_):
             changed = series.ne(series.shift()).to_numpy(dtype=bool, na_value=True)[1:]
         starts[1:] |= changed
     run_starts = np.flatnonzero(starts)
