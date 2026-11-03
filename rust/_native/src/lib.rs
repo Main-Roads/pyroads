@@ -2,7 +2,6 @@ use std::cmp::Ordering;
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
 use rayon::prelude::*;
 
 type OverlapResult = (Vec<i64>, Vec<i64>, Vec<f64>);
@@ -52,24 +51,6 @@ where
             .iter_mut()
             .enumerate()
             .for_each(|(index, item)| f(index, item));
-    }
-}
-
-fn for_each_chunk_mut<T, F>(items: &mut [T], chunk_size: usize, parallel: bool, f: F)
-where
-    T: Send,
-    F: Fn(usize, &mut [T]) + Sync + Send,
-{
-    if parallel {
-        items
-            .par_chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(index, chunk)| f(index, chunk));
-    } else {
-        items
-            .chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(index, chunk)| f(index, chunk));
     }
 }
 
@@ -935,10 +916,10 @@ fn cross_sections_group(
             } else {
                 path_tail[path] = previous_source;
             }
-            if path_head[path] < 0 {
-                if let Some(position) = active_paths.iter().position(|&active| active == path) {
-                    active_paths.remove(position);
-                }
+            if path_head[path] < 0
+                && let Some(position) = active_paths.iter().position(|&active| active == path)
+            {
+                active_paths.remove(position);
             }
         }
     }
@@ -1184,58 +1165,6 @@ fn find_overlapping_intervals<'py>(
 }
 
 #[pyfunction]
-fn find_overlapping_intervals_parallel<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyList>,
-) -> PyResult<Vec<(Py<PyArray1<i64>>, Py<PyArray1<i64>>, Py<PyArray1<f64>>)>> {
-    let owned_groups: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = groups
-        .iter()
-        .map(|group| {
-            let tuple = group.cast::<PyTuple>()?;
-            if tuple.len() != 4 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "each overlap group must contain four arrays",
-                ));
-            }
-            let target_starts = tuple.get_item(0)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let target_ends = tuple.get_item(1)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let data_starts = tuple.get_item(2)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let data_ends = tuple.get_item(3)?.extract::<PyReadonlyArray1<'_, f64>>()?;
-            let target_starts = target_starts.as_slice()?.to_vec();
-            let target_ends = target_ends.as_slice()?.to_vec();
-            let data_starts = data_starts.as_slice()?.to_vec();
-            let data_ends = data_ends.as_slice()?.to_vec();
-            if target_starts.len() != target_ends.len() || data_starts.len() != data_ends.len() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "interval start and end arrays must have matching lengths",
-                ));
-            }
-            Ok((target_starts, target_ends, data_starts, data_ends))
-        })
-        .collect::<PyResult<_>>()?;
-
-    let results = py.detach(|| {
-        owned_groups
-            .par_iter()
-            .map(|(target_starts, target_ends, data_starts, data_ends)| {
-                find_overlaps(target_starts, target_ends, data_starts, data_ends)
-            })
-            .collect::<Vec<_>>()
-    });
-
-    Ok(results
-        .into_iter()
-        .map(|(target_indices, data_indices, overlap_lengths)| {
-            (
-                PyArray1::from_vec(py, target_indices).unbind(),
-                PyArray1::from_vec(py, data_indices).unbind(),
-                PyArray1::from_vec(py, overlap_lengths).unbind(),
-            )
-        })
-        .collect())
-}
-
-#[pyfunction]
 fn aggregate_all_targets_numeric<'py>(
     py: Python<'py>,
     n_targets: usize,
@@ -1334,244 +1263,6 @@ fn aggregate_all_targets_numeric<'py>(
             );
         },
     );
-
-    Ok(PyArray1::from_vec(py, results).unbind())
-}
-
-#[pyfunction]
-fn aggregate_all_targets_numeric_batch<'py>(
-    py: Python<'py>,
-    n_targets: usize,
-    target_indices: PyReadonlyArray1<'py, i64>,
-    data_indices: PyReadonlyArray1<'py, i64>,
-    overlap_lengths: PyReadonlyArray1<'py, f64>,
-    values: PyReadonlyArray2<'py, f64>,
-    data_lengths: PyReadonlyArray1<'py, f64>,
-    original_indices: PyReadonlyArray1<'py, i64>,
-    target_lengths: PyReadonlyArray1<'py, f64>,
-    agg_types: PyReadonlyArray1<'py, i64>,
-    percentiles: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let target_indices = target_indices.as_slice()?;
-    let data_indices = data_indices.as_slice()?;
-    let overlap_lengths = overlap_lengths.as_slice()?;
-    let value_shape = values.shape().to_vec();
-    let values = values.as_slice()?;
-    let data_lengths = data_lengths.as_slice()?;
-    let original_indices = original_indices.as_slice()?;
-    let target_lengths = target_lengths.as_slice()?;
-    let agg_types = agg_types.as_slice()?;
-    let percentiles = percentiles.as_slice()?;
-    if value_shape.len() != 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "values must be a two-dimensional array",
-        ));
-    }
-    let action_count = value_shape[0];
-    let data_count = value_shape[1];
-    if target_indices.len() != data_indices.len() || target_indices.len() != overlap_lengths.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "overlap arrays must have matching lengths",
-        ));
-    }
-    if data_lengths.len() != data_count || original_indices.len() != data_count {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "data arrays must match the values column length",
-        ));
-    }
-    if target_lengths.len() != n_targets
-        || agg_types.len() != action_count
-        || percentiles.len() != action_count
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "batch aggregation arrays have inconsistent lengths",
-        ));
-    }
-
-    let mut offsets = vec![0usize; n_targets + 1];
-    for &target_index in target_indices {
-        if target_index < 0 || target_index as usize >= n_targets {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "target index is out of bounds",
-            ));
-        }
-        offsets[target_index as usize + 1] += 1;
-    }
-    for target in 0..n_targets {
-        offsets[target + 1] += offsets[target];
-    }
-    let mut grouped_data_indices = vec![0usize; data_indices.len()];
-    let mut grouped_overlaps = vec![0.0; overlap_lengths.len()];
-    let mut positions = offsets[..n_targets].to_vec();
-    for (position, (&target_index, &data_index)) in
-        target_indices.iter().zip(data_indices).enumerate()
-    {
-        if data_index < 0 || data_index as usize >= data_count {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "data index is out of bounds",
-            ));
-        }
-        let target = target_index as usize;
-        let output_position = positions[target];
-        grouped_data_indices[output_position] = data_index as usize;
-        grouped_overlaps[output_position] = overlap_lengths[position];
-        positions[target] += 1;
-    }
-
-    let mut results = vec![f64::NAN; action_count * n_targets];
-    if n_targets > 0 {
-        for_each_chunk_mut(
-            &mut results,
-            n_targets,
-            action_count > 1 && n_targets >= PARALLEL_MIN_ITEMS,
-            |action, action_results| {
-                let action_values = &values[action * data_count..(action + 1) * data_count];
-                for target in 0..n_targets {
-                    let start = offsets[target];
-                    let end = offsets[target + 1];
-                    if start == end {
-                        continue;
-                    }
-                    let mut target_values = Vec::with_capacity(end - start);
-                    let mut target_overlaps = Vec::with_capacity(end - start);
-                    let mut target_data_lengths = Vec::with_capacity(end - start);
-                    let mut target_original_indices = Vec::with_capacity(end - start);
-                    for position in start..end {
-                        let data_index = grouped_data_indices[position];
-                        target_values.push(action_values[data_index]);
-                        target_overlaps.push(grouped_overlaps[position]);
-                        target_data_lengths.push(data_lengths[data_index]);
-                        target_original_indices.push(original_indices[data_index]);
-                    }
-                    action_results[target] = aggregate_target(
-                        &target_values,
-                        &target_overlaps,
-                        &target_data_lengths,
-                        &target_original_indices,
-                        target_lengths[target],
-                        agg_types[action],
-                        percentiles[action],
-                    );
-                }
-            },
-        );
-    }
-
-    Ok(PyArray1::from_vec(py, results).unbind())
-}
-
-#[pyfunction]
-fn merge_numeric_group<'py>(
-    py: Python<'py>,
-    target_starts: PyReadonlyArray1<'py, f64>,
-    target_ends: PyReadonlyArray1<'py, f64>,
-    data_starts: PyReadonlyArray1<'py, f64>,
-    data_ends: PyReadonlyArray1<'py, f64>,
-    values: PyReadonlyArray2<'py, f64>,
-    data_lengths: PyReadonlyArray1<'py, f64>,
-    original_indices: PyReadonlyArray1<'py, i64>,
-    target_lengths: PyReadonlyArray1<'py, f64>,
-    agg_types: PyReadonlyArray1<'py, i64>,
-    percentiles: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let target_starts = target_starts.as_slice()?;
-    let target_ends = target_ends.as_slice()?;
-    let data_starts = data_starts.as_slice()?;
-    let data_ends = data_ends.as_slice()?;
-    let value_shape = values.shape().to_vec();
-    let values = values.as_slice()?;
-    let data_lengths = data_lengths.as_slice()?;
-    let original_indices = original_indices.as_slice()?;
-    let target_lengths = target_lengths.as_slice()?;
-    let agg_types = agg_types.as_slice()?;
-    let percentiles = percentiles.as_slice()?;
-
-    if target_starts.len() != target_ends.len()
-        || data_starts.len() != data_ends.len()
-        || target_starts.len() != target_lengths.len()
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "merge interval arrays must have matching lengths",
-        ));
-    }
-    if value_shape.len() != 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "values must be a two-dimensional array",
-        ));
-    }
-    let action_count = value_shape[0];
-    let data_count = value_shape[1];
-    if data_lengths.len() != data_count
-        || original_indices.len() != data_count
-        || agg_types.len() != action_count
-        || percentiles.len() != action_count
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "merge action arrays have inconsistent lengths",
-        ));
-    }
-
-    let (target_indices, data_indices, overlap_lengths) =
-        find_overlaps(target_starts, target_ends, data_starts, data_ends);
-    let n_targets = target_starts.len();
-    let mut offsets = vec![0usize; n_targets + 1];
-    for &target_index in &target_indices {
-        offsets[target_index as usize + 1] += 1;
-    }
-    for target in 0..n_targets {
-        offsets[target + 1] += offsets[target];
-    }
-    let mut grouped_data_indices = vec![0usize; data_indices.len()];
-    let mut grouped_overlaps = vec![0.0; overlap_lengths.len()];
-    let mut positions = offsets[..n_targets].to_vec();
-    for (position, (&target_index, &data_index)) in
-        target_indices.iter().zip(&data_indices).enumerate()
-    {
-        let target = target_index as usize;
-        let output_position = positions[target];
-        grouped_data_indices[output_position] = data_index as usize;
-        grouped_overlaps[output_position] = overlap_lengths[position];
-        positions[target] += 1;
-    }
-
-    let mut results = vec![f64::NAN; action_count * n_targets];
-    if n_targets > 0 {
-        for_each_chunk_mut(
-            &mut results,
-            n_targets,
-            action_count > 1 && n_targets >= PARALLEL_MIN_ITEMS,
-            |action, action_results| {
-                let action_values = &values[action * data_count..(action + 1) * data_count];
-                for target in 0..n_targets {
-                    let start = offsets[target];
-                    let end = offsets[target + 1];
-                    if start == end {
-                        continue;
-                    }
-                    let mut target_values = Vec::with_capacity(end - start);
-                    let mut target_overlaps = Vec::with_capacity(end - start);
-                    let mut target_data_lengths = Vec::with_capacity(end - start);
-                    let mut target_original_indices = Vec::with_capacity(end - start);
-                    for position in start..end {
-                        let data_index = grouped_data_indices[position];
-                        target_values.push(action_values[data_index]);
-                        target_overlaps.push(grouped_overlaps[position]);
-                        target_data_lengths.push(data_lengths[data_index]);
-                        target_original_indices.push(original_indices[data_index]);
-                    }
-                    action_results[target] = aggregate_target(
-                        &target_values,
-                        &target_overlaps,
-                        &target_data_lengths,
-                        &target_original_indices,
-                        target_lengths[target],
-                        agg_types[action],
-                        percentiles[action],
-                    );
-                }
-            },
-        );
-    }
 
     Ok(PyArray1::from_vec(py, results).unbind())
 }
@@ -2032,6 +1723,50 @@ fn linspace_steps_batch<'py>(
     ))
 }
 
+/// Number of fixed-length parts covering `start..end`.
+fn fixed_segment_count(start: f64, end: f64, segment_length: f64) -> usize {
+    ((end - start) / segment_length).ceil().max(0.0) as usize
+}
+
+/// Allocate one output buffer for rows of known sizes and fill each row's
+/// slice with `fill(row, slice)`, in parallel for large inputs.
+fn fill_rows<T, F>(counts: &[usize], fill: F) -> (Vec<T>, Vec<i64>)
+where
+    T: Default + Clone + Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
+{
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    offsets.push(0_usize);
+    for &count in counts {
+        offsets.push(offsets[offsets.len() - 1] + count);
+    }
+    let mut values = vec![T::default(); offsets[counts.len()]];
+    let chunks = split_by_offsets(&mut values, &offsets, 1);
+    let work = |(row, chunk): (usize, &mut [T])| fill(row, chunk);
+    if counts.len() >= PARALLEL_MIN_ITEMS {
+        chunks.into_par_iter().enumerate().for_each(work);
+    } else {
+        chunks.into_iter().enumerate().for_each(work);
+    }
+    (
+        values,
+        offsets.into_iter().map(|offset| offset as i64).collect(),
+    )
+}
+
+fn check_fixed_segment_input(
+    measure_from: &[f64],
+    measure_to: &[f64],
+    segment_length: f64,
+) -> PyResult<()> {
+    if measure_from.len() != measure_to.len() || segment_length <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "fixed segment arrays must match and segment_length must be positive",
+        ));
+    }
+    Ok(())
+}
+
 #[pyfunction]
 fn fixed_segment_boundaries_batch<'py>(
     py: Python<'py>,
@@ -2041,30 +1776,22 @@ fn fixed_segment_boundaries_batch<'py>(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i64>>)> {
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
-    if measure_from.len() != measure_to.len() || segment_length <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "fixed segment arrays must match and segment_length must be positive",
-        ));
-    }
-    let row_count = measure_from.len();
-    let rows: Vec<Vec<f64>> =
-        collect_indexed(row_count, row_count >= PARALLEL_MIN_ITEMS, |index| {
-            let start = measure_from[index];
-            let end = measure_to[index];
-            let count = ((end - start) / segment_length).ceil().max(0.0) as usize;
-            let mut boundaries: Vec<f64> = (0..count)
-                .map(|part| start + part as f64 * segment_length)
-                .collect();
-            boundaries.push(end);
-            boundaries
-        });
-    let mut values = Vec::new();
-    let mut offsets = Vec::with_capacity(rows.len() + 1);
-    offsets.push(0_i64);
-    for row in rows {
-        values.extend(row);
-        offsets.push(values.len() as i64);
-    }
+    check_fixed_segment_input(measure_from, measure_to, segment_length)?;
+    let (values, offsets) = py.detach(|| {
+        let counts: Vec<usize> = measure_from
+            .iter()
+            .zip(measure_to)
+            .map(|(&start, &end)| fixed_segment_count(start, end, segment_length) + 1)
+            .collect();
+        fill_rows(&counts, |row, boundaries: &mut [f64]| {
+            let start = measure_from[row];
+            let last = boundaries.len() - 1;
+            for (part, boundary) in boundaries[..last].iter_mut().enumerate() {
+                *boundary = start + part as f64 * segment_length;
+            }
+            boundaries[last] = measure_to[row];
+        })
+    });
     Ok((
         PyArray1::from_vec(py, values).unbind(),
         PyArray1::from_vec(py, offsets).unbind(),
@@ -2080,27 +1807,23 @@ fn fixed_segment_rows<'py>(
 ) -> PyResult<(Py<PyArray1<i64>>, Py<PyArray1<i64>>)> {
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
-    if measure_from.len() != measure_to.len() || segment_length <= 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "fixed segment arrays must match and segment_length must be positive",
-        ));
-    }
-    let row_count = measure_from.len();
-    let rows: Vec<Vec<i64>> =
-        collect_indexed(row_count, row_count >= PARALLEL_MIN_ITEMS, |index| {
-            let count = ((measure_to[index] - measure_from[index]) / segment_length)
-                .ceil()
-                .max(0.0) as usize;
-            (0..count).map(|part| part as i64).collect()
+    check_fixed_segment_input(measure_from, measure_to, segment_length)?;
+    let (source_indices, part_indices) = py.detach(|| {
+        let counts: Vec<usize> = measure_from
+            .iter()
+            .zip(measure_to)
+            .map(|(&start, &end)| fixed_segment_count(start, end, segment_length))
+            .collect();
+        let (source_indices, _) = fill_rows(&counts, |row, sources: &mut [i64]| {
+            sources.fill(row as i64);
         });
-    let mut source_indices = Vec::new();
-    let mut part_indices = Vec::new();
-    for (source, parts) in rows.into_iter().enumerate() {
-        for part in parts {
-            source_indices.push(source as i64);
-            part_indices.push(part);
-        }
-    }
+        let (part_indices, _) = fill_rows(&counts, |_, parts: &mut [i64]| {
+            for (part, value) in parts.iter_mut().enumerate() {
+                *value = part as i64;
+            }
+        });
+        (source_indices, part_indices)
+    });
     Ok((
         PyArray1::from_vec(py, source_indices).unbind(),
         PyArray1::from_vec(py, part_indices).unbind(),
@@ -2414,10 +2137,7 @@ fn segment_ids_by_true_discontinuity<'py>(
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_overlapping_intervals, m)?)?;
-    m.add_function(wrap_pyfunction!(find_overlapping_intervals_parallel, m)?)?;
     m.add_function(wrap_pyfunction!(aggregate_all_targets_numeric, m)?)?;
-    m.add_function(wrap_pyfunction!(aggregate_all_targets_numeric_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(merge_numeric_group, m)?)?;
     m.add_function(wrap_pyfunction!(aggregate_keep_longest_categorical, m)?)?;
     m.add_function(wrap_pyfunction!(merge_groups, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
@@ -2630,6 +2350,19 @@ mod tests {
         assert_eq!(rows.true_to, vec![1.0, 2.0, 3.0, 6.0]);
         assert_eq!(rows.original_index, vec![0, 0, -1, 1]);
         assert_eq!(rows.additional_index, vec![-1, 0, 0, -1]);
+    }
+
+    #[test]
+    fn fill_rows_writes_each_row_slice() {
+        let (values, offsets) = fill_rows(&[2, 0, 3], |row, slice: &mut [i64]| {
+            for (part, value) in slice.iter_mut().enumerate() {
+                *value = row as i64 * 10 + part as i64;
+            }
+        });
+        assert_eq!(values, vec![0, 1, 20, 21, 22]);
+        assert_eq!(offsets, vec![0, 2, 2, 5]);
+        assert_eq!(fixed_segment_count(0.0, 250.0, 100.0), 3);
+        assert_eq!(fixed_segment_count(5.0, 5.0, 100.0), 0);
     }
 
     #[test]
