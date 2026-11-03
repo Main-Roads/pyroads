@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from .as_metres import as_metres
-from pyroads.segmenter._util.linspace_steps import fixed_segment_boundaries_batch
+from pyroads.segmenter._util.linspace_steps import fixed_segment_boundaries_flat
 
 def make_segments(
 	data: Any,
@@ -81,20 +81,22 @@ def make_segments(
 	new_data.insert(len(new_data.columns) - 1, 'Length', new_data[ends[0]] - new_data[starts[0]])
 	
 	# Reshape the data into size specified in 'max_segment'
-	segment_boundaries = fixed_segment_boundaries_batch(
+	_, boundary_offsets = fixed_segment_boundaries_flat(
 		new_data[starts[0]].to_numpy(dtype=np.float64),
 		new_data[ends[0]].to_numpy(dtype=np.float64),
 		max_segment,
 	)
-	segment_counts = np.asarray([len(boundaries) - 1 for boundaries in segment_boundaries], dtype=np.int64)
-	new_data = new_data.reindex(new_data.index.repeat(segment_counts))
+	segment_counts = np.diff(boundary_offsets) - 1
+	new_data = new_data.take(np.repeat(np.arange(len(new_data)), segment_counts))
+	# Position of each output row within its source row.
+	part_index = np.arange(segment_counts.sum()) - np.repeat(np.cumsum(segment_counts) - segment_counts, segment_counts)
 	
 	#A start_end is any observation that is too small to be split, hence it is both the start and the end of a segment.	
 	new_data['start_end'] = np.where(new_data['Length'] <= max_segment, True, False)
 
 	for start_, end_ in zip(starts, ends):
 		# Increment the start rows by the segment size
-		new_data[start_] = (new_data[start_] + new_data.groupby(level=0).cumcount() * max_segment)
+		new_data[start_] = new_data[start_] + part_index * max_segment
 		new_data[end_] = np.where(((new_data[start_].shift(-1) - new_data[start_]) == max_segment), new_data[start_].shift(-1), new_data[end_])
 
 
