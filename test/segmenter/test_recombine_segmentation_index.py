@@ -1,8 +1,5 @@
-
-
-
-
 import pandas as pd
+import pytest
 
 
 def test_recombine_segmentation_index():
@@ -97,6 +94,7 @@ def test_recombine_segmentation_index_leaves_unmatched_rows_empty():
     assert np.all(result.index == segmentation.index)
 
 
+@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
 def test_longest_overlap_positions_grouped_fallback_matches_native(monkeypatch):
     import numpy as np
     import pytest

@@ -1,4 +1,4 @@
-
+import pytest
 
 
 def test_split_rows_by_segmentation_without_poes():
@@ -248,6 +248,7 @@ def test_split_rows_by_segmentation_preserves_indexes():
     #     check_like=False, # ignore column order and label order
     # )
 
+@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
 def test_split_rows_by_segmentation_fallback_matches_native(monkeypatch):
     import numpy as np
     import pandas as pd

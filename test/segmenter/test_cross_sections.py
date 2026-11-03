@@ -1,3 +1,4 @@
+import pytest
 
 
 def test_cross_sections():
@@ -156,6 +157,7 @@ def test_cross_sections_skips_missing_group_keys():
     pd.testing.assert_frame_equal(result, expected)
 
 
+@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
 def test_cross_sections_numba_fallback_matches_native(monkeypatch):
     import pandas as pd
     import pytest
