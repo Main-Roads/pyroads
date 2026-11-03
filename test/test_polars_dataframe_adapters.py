@@ -49,3 +49,44 @@ def test_mapping_accepts_polars():
 
     assert isinstance(result, pl.Series)
     assert result.to_list() == ["DGA", "Concrete"]
+
+def test_adapters_match_python_list_conversion():
+    import datetime
+    import numpy as np
+    import pandas as pd
+    import pytest
+
+    pl = pytest.importorskip("polars")
+    from pyroads._dataframe import _to_pandas, _to_polars
+
+    polars_frame = pl.DataFrame({
+        "i64": pl.Series([1, -2, 3], dtype=pl.Int64),
+        "i32": pl.Series([1, 2, 3], dtype=pl.Int32),
+        "u64": pl.Series([1, 2, 3], dtype=pl.UInt64),
+        "f32": pl.Series([0.5, 1.25, 2.0], dtype=pl.Float32),
+        "f64": [0.1, float("nan"), 0.3],
+        "int_null": pl.Series([1, None, 3], dtype=pl.Int64),
+        "float_null": pl.Series([1.5, None, 3.5], dtype=pl.Float64),
+        "bool": [True, False, True],
+        "bool_null": pl.Series([True, None, False], dtype=pl.Boolean),
+        "text": ["a", None, "c"],
+        "date": [datetime.date(2024, 1, day) for day in (1, 2, 3)],
+    })
+    expected = pd.DataFrame(polars_frame.to_dict(as_series=False))
+    pd.testing.assert_frame_equal(_to_pandas(polars_frame), expected, check_exact=True)
+
+    pandas_frame = pd.DataFrame({
+        "i64": np.array([1, -2, 3]),
+        "i32": np.array([1, 2, 3], dtype=np.int32),
+        "f32": np.array([0.5, 1.25, 2.0], dtype=np.float32),
+        "f64": [0.1, np.nan, 0.3],
+        "bool": [True, False, True],
+        "nullable": pd.array([1, None, 3], dtype="Int64"),
+        "text": ["a", "b", "c"],
+    })
+    expected_polars = pl.DataFrame(pandas_frame.to_dict(orient="list"))
+    result = _to_polars(pandas_frame, pl)
+    assert result.schema == expected_polars.schema
+    assert result.equals(expected_polars, null_equal=True)
+    series = _to_polars(pandas_frame["i32"], pl)
+    assert series.dtype == pl.Int64 and series.to_list() == [1, 2, 3]
