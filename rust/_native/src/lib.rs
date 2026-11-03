@@ -860,6 +860,63 @@ fn cross_sections_run(
     Ok(combined)
 }
 
+/// Minimum data start over positions of the end-sorted data order. NaN starts
+/// are stored as -inf so they are never skipped (they can still overlap).
+struct StartMinTree {
+    size: usize,
+    count: usize,
+    nodes: Vec<f64>,
+}
+
+impl StartMinTree {
+    fn new(starts: impl ExactSizeIterator<Item = f64>) -> Self {
+        let count = starts.len();
+        let size = count.next_power_of_two().max(1);
+        let mut nodes = vec![f64::INFINITY; 2 * size];
+        for (position, start) in starts.enumerate() {
+            nodes[size + position] = if start.is_nan() {
+                f64::NEG_INFINITY
+            } else {
+                start
+            };
+        }
+        for node in (1..size).rev() {
+            nodes[node] = nodes[2 * node].min(nodes[2 * node + 1]);
+        }
+        StartMinTree { size, count, nodes }
+    }
+
+    /// Smallest position `>= position` whose start is below `threshold`, or `count`.
+    fn next_below(&self, position: usize, threshold: f64) -> usize {
+        if position >= self.count {
+            return self.count;
+        }
+        let mut node = position + self.size;
+        while self.nodes[node] >= threshold {
+            while node & 1 == 1 {
+                node >>= 1;
+            }
+            if node == 0 {
+                return self.count;
+            }
+            node += 1;
+        }
+        while node < self.size {
+            node *= 2;
+            if self.nodes[node] >= threshold {
+                node += 1;
+            }
+        }
+        (node - self.size).min(self.count)
+    }
+}
+
+/// Consecutive non-overlapping candidates scanned before jumping with the tree.
+const OVERLAP_SCAN_MISSES: usize = 16;
+
+/// Return every overlapping `(target, data, overlap)` triple. For each target,
+/// pairs are emitted in order of data end (the order of a forward scan over
+/// the end-sorted data), which fixes the floating-point order of later sums.
 fn find_overlaps(
     tgt_starts: &[f64],
     tgt_ends: &[f64],
@@ -872,6 +929,8 @@ fn find_overlaps(
             .partial_cmp(&data_ends[right])
             .unwrap_or(Ordering::Equal)
     });
+    let sorted_starts: Vec<f64> = data_order.iter().map(|&row| data_starts[row]).collect();
+    let tree = StartMinTree::new(sorted_starts.iter().copied());
     let capacity = tgt_starts.len().saturating_mul(5).max(1000);
     let mut target_indices = Vec::with_capacity(capacity);
     let mut data_indices = Vec::with_capacity(capacity);
@@ -883,28 +942,44 @@ fn find_overlaps(
         if target_end <= target_start {
             continue;
         }
-        let mut low = 0;
+        let mut position = 0;
         let mut high = data_order.len();
-        while low < high {
-            let middle = (low + high) / 2;
+        while position < high {
+            let middle = (position + high) / 2;
             if data_ends[data_order[middle]] <= target_start {
-                low = middle + 1;
+                position = middle + 1;
             } else {
                 high = middle;
             }
         }
-        for &data_index in &data_order[low..] {
-            let data_start = data_starts[data_index];
-            let data_end = data_ends[data_index];
+        let mut misses = 0;
+        // Data is sorted by end, so every later row ends after target_start;
+        // a row overlaps when it also starts before target_end. Scan forward,
+        // and after a run of misses jump to the next row starting early enough.
+        while position < data_order.len() {
+            if misses >= OVERLAP_SCAN_MISSES {
+                position = tree.next_below(position, target_end);
+                misses = 0;
+                if position >= data_order.len() {
+                    break;
+                }
+            }
+            let data_start = sorted_starts[position];
             if data_start >= target_end {
+                misses += 1;
+                position += 1;
                 continue;
             }
-            let overlap_length = target_end.min(data_end) - target_start.max(data_start);
+            let data_index = data_order[position];
+            let overlap_length =
+                target_end.min(data_ends[data_index]) - target_start.max(data_start);
             if overlap_length > 0.0 {
                 target_indices.push(target_index as i64);
                 data_indices.push(data_index as i64);
                 overlap_lengths.push(overlap_length);
             }
+            misses = 0;
+            position += 1;
         }
     }
     (target_indices, data_indices, overlap_lengths)
@@ -2302,6 +2377,75 @@ mod tests {
             source: &[0, 5],
         };
         assert!(cross_sections_run(&events, &[0, 2]).is_err());
+    }
+
+    fn brute_force_overlaps(
+        tgt_starts: &[f64],
+        tgt_ends: &[f64],
+        data_starts: &[f64],
+        data_ends: &[f64],
+    ) -> OverlapResult {
+        let mut data_order: Vec<usize> = (0..data_ends.len()).collect();
+        data_order.sort_unstable_by(|&left, &right| {
+            data_ends[left]
+                .partial_cmp(&data_ends[right])
+                .unwrap_or(Ordering::Equal)
+        });
+        let mut result: OverlapResult = (Vec::new(), Vec::new(), Vec::new());
+        for target in 0..tgt_starts.len() {
+            if tgt_ends[target] <= tgt_starts[target] {
+                continue;
+            }
+            for &row in &data_order {
+                if data_ends[row] <= tgt_starts[target] || data_starts[row] >= tgt_ends[target] {
+                    continue;
+                }
+                let overlap =
+                    tgt_ends[target].min(data_ends[row]) - tgt_starts[target].max(data_starts[row]);
+                if overlap > 0.0 {
+                    result.0.push(target as i64);
+                    result.1.push(row as i64);
+                    result.2.push(overlap);
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn find_overlaps_matches_brute_force_with_long_intervals() {
+        let mut seed = 7_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as f64 / (1_u64 << 31) as f64
+        };
+        let mut data_starts: Vec<f64> = (0..3_000).map(|row| row as f64).collect();
+        let mut data_ends: Vec<f64> = data_starts.iter().map(|start| start + 1.0).collect();
+        // Long intervals sort last by end and defeat a simple early exit.
+        data_starts.extend([0.0, 1_000.0, 2_500.5]);
+        data_ends.extend([5_000.0, 4_000.0, 4_500.0]);
+        for _ in 0..500 {
+            let start = (next() * 3_000.0).floor();
+            data_starts.push(start);
+            data_ends.push(start + 0.5 + (next() * 40.0).floor());
+        }
+        let tgt_starts: Vec<f64> = (0..400).map(|target| target as f64 * 7.5).collect();
+        let tgt_ends: Vec<f64> = tgt_starts.iter().map(|start| start + 7.5).collect();
+        let expected = brute_force_overlaps(&tgt_starts, &tgt_ends, &data_starts, &data_ends);
+        let actual = find_overlaps(&tgt_starts, &tgt_ends, &data_starts, &data_ends);
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual.1, expected.1);
+        assert_eq!(actual.2, expected.2);
+    }
+
+    #[test]
+    fn start_min_tree_finds_next_position_below_threshold() {
+        let tree = StartMinTree::new([5.0, 9.0, f64::NAN, 7.0, 1.0].into_iter());
+        assert_eq!(tree.next_below(0, 6.0), 0);
+        assert_eq!(tree.next_below(1, 6.0), 2);
+        assert_eq!(tree.next_below(3, 6.0), 4);
+        assert_eq!(tree.next_below(3, 1.0), 5);
+        assert_eq!(tree.next_below(5, 100.0), 5);
     }
 
     #[test]

@@ -85,6 +85,17 @@ def _find_overlapping_intervals_sorted_numba(
     sorted_data_ends = data_ends[data_order]
     sorted_data_starts = data_starts[data_order]
 
+    # suffix_min_start[i] is the smallest start in sorted positions i..n; once
+    # it reaches the target end, no later data row can overlap. NaN starts
+    # count as -inf so they are never skipped.
+    suffix_min_start = np.empty(n_data + 1, dtype=np.float64)
+    suffix_min_start[n_data] = np.inf
+    for d_sorted in range(n_data - 1, -1, -1):
+        d_start = sorted_data_starts[d_sorted]
+        if np.isnan(d_start):
+            d_start = -np.inf
+        suffix_min_start[d_sorted] = min(suffix_min_start[d_sorted + 1], d_start)
+
     # Pre-allocate result arrays with reasonable initial capacity
     # Estimate average overlaps per target segment
     initial_capacity = max(n_tgt * 5, 1000)
@@ -112,8 +123,10 @@ def _find_overlapping_intervals_sorted_numba(
                 hi = mid
 
         # Scan forward through potentially overlapping data segments
-        # Since sorted by END, once we find data_end > t_start, we scan all remaining
+        # Since sorted by END, every later data_end > t_start
         for d_sorted in range(lo, n_data):
+            if suffix_min_start[d_sorted] >= t_end:
+                break
             d_start = sorted_data_starts[d_sorted]
             d_end = sorted_data_ends[d_sorted]
 
