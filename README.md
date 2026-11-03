@@ -72,7 +72,7 @@ build environment. Install a tagged release, or `main` for the latest
 unreleased changes:
 
 ```bash
-pip install git+https://github.com/Main-Roads/pyroads.git@v0.8.0
+pip install git+https://github.com/Main-Roads/pyroads.git@v0.9.0
 pip install git+https://github.com/Main-Roads/pyroads.git@main
 ```
 
@@ -86,8 +86,8 @@ uv sync
 uv run pytest
 ```
 
-Numba is a required dependency because the default interval merge and several
-segmentation kernels use compiled NumPy/Numba implementations.
+Numba is a required dependency. It provides the fallback kernels used when the
+Rust extension is unavailable, and is imported only when one of them runs.
 
 ## Public API
 

@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.9.0 - 2026-11-04
+
+### Performance
+
+- `segmenter.cross_sections` sweeps every group in one native call, tracks
+  only the sources active in each section, and grows its output as needed.
+  One road with three lanes of 6,000 rows went from 1.48s to 0.15s, and a
+  120,000-row group that used to raise `MemoryError` (about 215 GiB) now
+  takes 0.49s.
+- `check_linear_index_is_ordered_and_disjoint` and
+  `check_monotonically_increasing_segments` no longer loop over groups: 1M
+  rows in 20k groups went from about 12s to 0.12s. These checks run before
+  `cross_sections` and `split_rows_by_segmentation`.
+- The interval merge overlap search no longer scans data that cannot overlap
+  a target. One group of 400k data rows went from 10.6s to 0.02s; results
+  are bit-identical.
+- `on_slk_intervals` uses the native path for every data index. String
+  indexes, and the deprecated `KeepLongestSegment` on text columns, used to
+  fall back to the dense O(targets x data) implementation (0.37s -> 0.008s
+  on a 60k-row example).
+- Merge group ids are built from runs of equal keys, and already-sorted
+  groups skip a sort and several copies: 300k targets / 3M data rows with
+  two string keys went from 1.05s to 0.61s.
+- Homogeneous segmentation (MCV and SHS) works on array slices instead of a
+  DataFrame per segment: MCV on 200k rows went from 37s to 5.5s.
+- `split_rows_by_segmentation` overlays all groups in one native call: 720k
+  rows in 3,000 roads went from 6.5s to 0.45s.
+- `split_rows_by_category_to_max_segment_length` is vectorized: 90k rows
+  went from 0.77s to 0.10s.
+- `segment_by_categories_and_slk_discontinuities` and the `_true_` variant
+  sort only the key columns: 3M pre-sorted rows went from 1.27s to 0.49s.
+- `reshape.make_segments` is about twice as fast, and segment boundaries are
+  available as flat arrays (`linspace_steps_flat`,
+  `fixed_segment_boundaries_flat`).
+- Numeric columns are converted between pandas and Polars without Python
+  lists (2M rows: 1.20s -> 0.32s and 1.68s -> 0.62s).
+- Numba is imported only when a Numba fallback kernel runs.
+
+### Fixed
+
+- `check_linear_index_is_ordered_and_disjoint` compared every row with the
+  first row of its group instead of the previous row, so overlapping rows
+  could pass. **Inputs with overlapping rows that used to be accepted now
+  raise `ValueError`**, including overlaps caused by floating-point noise
+  such as `0.1 * 3` versus `0.3`.
+- Homogeneous segmentation:
+  - gave unsorted input the ids of other rows; ids now follow their rows;
+  - failed with a length mismatch when a variable had missing values; those
+    rows now get `<NA>` and the result has the nullable `Int64` dtype;
+  - returned a `0..n-1` index instead of the input index when all rows
+    fitted in one segment;
+  - never finished when a row was longer than the maximum segment length.
+- `on_slk_intervals` truncated a float data index (`IndexOfMax` returned
+  `20.0` for `20.7`), and a negative integer index made `Max`, `Min`,
+  `IndexOfMax` and `IndexOfMin` return NaN.
+- `split_rows_by_category_to_max_segment_length` gave zero-length output rows
+  the values of the row before their group, which could belong to another
+  road; they now get missing values. Value columns follow the input column
+  order instead of depending on Python's hash seed.
+- `reshape.interval_merge` ignored the SLK lengths of the left frame when
+  both SLK and true columns were given, so the two frames could be cut on
+  different grids and fail to join. Its output column order no longer
+  depends on Python's hash seed.
+
+### Changed
+
+- With a string or other non-numeric data index, `on_slk_intervals` now
+  breaks ties in `Max`, `Min`, `IndexOfMax`, `IndexOfMin`, `KeepLongest` and
+  `LengthWeightedPercentile` like the native path does for numeric indexes,
+  and can differ from earlier results in the last digits because sums are
+  taken in a different order. `First` still picks the first overlapping row.
+- Native functions `find_overlapping_intervals_parallel`,
+  `aggregate_all_targets_numeric_batch`, `merge_numeric_group`,
+  `longest_overlap_positions_parallel` and `cross_sections` were removed from
+  the private `pyroads._native` module and replaced by batch functions.
+
 ## 0.8.0 - 2026-10-08
 
 ### Performance
