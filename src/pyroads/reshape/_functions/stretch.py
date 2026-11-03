@@ -45,7 +45,7 @@ def stretch(
 		keep_ranges (bool): Retains the slk_from and slk_to columns, but the values are repeated. Useful for regrouping into original intervals later.
 	"""
 
-	new_data = data.copy().reset_index(drop=True)  # Copy of the dataset
+	new_data = data.reset_index(drop=True)
 	new_data = new_data.dropna(thresh=2)  # drop any row that does not contain at least two non-missing values.
 	
 	# rename columns for consistency of output
@@ -62,7 +62,7 @@ def stretch(
 	# Change SLK variables to 32 bit integers of metres to avoid the issue with calculations on floating numbers
 	new_data[SLKs] = new_data[SLKs].apply(as_metres)
 	
-	lengths = new_data[ends[0]] - new_data[starts[0]]
+	lengths = (new_data[ends[0]] - new_data[starts[0]]).to_numpy()
 	gcd = np.gcd.reduce(lengths)
 	
 	if segment_size == 'GCD':
@@ -125,8 +125,6 @@ def stretch(
 		if as_km:
 			for SLK in SLKs:
 				new_data[SLK] = new_data[SLK] / 1000
-		else:
-			new_data.rename(columns={"SLK": "SLK_m", "true_SLK": "true_SLK_m"})
 	else:
 		new_data = new_data.drop([SLK for SLK in SLKs], axis=1)
 		new_data = new_data.reset_index(drop=True)
