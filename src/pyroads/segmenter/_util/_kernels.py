@@ -12,10 +12,10 @@ try:
 except ImportError:
     _rust_native = None
 
-try:
-    from numba import njit
-except ImportError:  # pragma: no cover - exercised when performance extras are absent
-    njit: Any = None
+from pyroads._lazy_numba import NUMBA_AVAILABLE, LazyNumba
+
+# Numba is imported the first time one of these kernels is called.
+njit: Any = LazyNumba(__name__).njit if NUMBA_AVAILABLE else None
 
 
 if njit is not None:

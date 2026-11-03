@@ -29,13 +29,13 @@ try:
 except ImportError:
     _rust_native = None
 
-try:
-    from numba import njit, prange
+from pyroads._lazy_numba import NUMBA_AVAILABLE, LazyNumba
 
-    NUMBA_AVAILABLE = True
-except ImportError:
-    NUMBA_AVAILABLE = False
-
+# Numba is imported the first time one of these kernels is called.
+prange = range
+if NUMBA_AVAILABLE:
+    njit = LazyNumba(__name__).njit
+else:
     # Stub decorator for when numba is not installed
     def njit(*args, **kwargs):
         def decorator(func):
@@ -44,8 +44,6 @@ except ImportError:
         if len(args) == 1 and callable(args[0]):
             return args[0]
         return decorator
-
-    prange = range
 
 
 # =============================================================================
