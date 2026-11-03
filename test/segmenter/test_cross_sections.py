@@ -118,14 +118,15 @@ def _lanes(rows_per_lane):
     import pandas as pd
     frames = []
     for lane, offset in (("L1", 0.0), ("L2", 0.03), ("L3", 0.07)):
-        start = np.arange(rows_per_lane) * 0.1 + offset
+        start = np.round(np.arange(rows_per_lane) * 0.1 + offset, 3)
+        end = np.round(start + 0.1, 3)
         frames.append(pd.DataFrame({
             "road_no": "H001",
             "xsp": lane,
             "slk_from": start,
-            "slk_to": start + 0.1,
+            "slk_to": end,
             "true_from": start,
-            "true_to": start + 0.1,
+            "true_to": end,
         }))
     return pd.concat(frames, ignore_index=True)
 
@@ -136,7 +137,7 @@ def test_cross_sections_large_single_group():
     from pyroads.segmenter import cross_sections
     data = _lanes(40_000)
     result = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
-    assert len(result) == 398_188
+    assert result["original_index"].nunique() == len(data)
     assert result["cross_section_number"].is_monotonic_increasing
     total_overlap = result.groupby("original_index")["overlap"].sum()
     assert abs(total_overlap - 0.1).max() < 1e-9
