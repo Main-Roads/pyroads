@@ -19,11 +19,68 @@ from . import _numba_merge as kernels
 def pandas_group_ids(
     target: pd.DataFrame, data: pd.DataFrame, join_left: List[str]
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Label rows of both frames with shared group ids; missing keys get -1."""
-    keys = pd.concat([target[join_left], data[join_left]], ignore_index=True)
+    """Label rows of both frames with shared group ids; missing keys get -1.
+
+    Groups are numbered in order of first appearance, target rows first.
+    """
+    target_runs = _run_starts(target, join_left)
+    data_runs = _run_starts(data, join_left)
+    if target_runs is None or data_runs is None:
+        keys = pd.concat([target[join_left], data[join_left]], ignore_index=True)
+        ids = _ngroup(keys, join_left)
+        return ids[: len(target)], ids[len(target) :]
+    # Rows in a run share their key, and each run's first row is where its
+    # key appears first, so numbering run starts numbers every row.
+    keys = pd.concat(
+        [target[join_left].iloc[target_runs], data[join_left].iloc[data_runs]],
+        ignore_index=True,
+    )
+    run_ids = _ngroup(keys, join_left)
+    return (
+        _expand_runs(run_ids[: len(target_runs)], target_runs, len(target)),
+        _expand_runs(run_ids[len(target_runs) :], data_runs, len(data)),
+    )
+
+
+def _ngroup(keys: pd.DataFrame, join_left: List[str]) -> np.ndarray:
     ids = keys.groupby(join_left, sort=False, dropna=True).ngroup()
-    ids = ids.fillna(-1).to_numpy(dtype=np.int64)
-    return ids[: len(target)], ids[len(target) :]
+    return ids.fillna(-1).to_numpy(dtype=np.int64)
+
+
+def _run_starts(frame: pd.DataFrame, join_left: List[str]) -> Any:
+    """Positions where any key differs from the previous row, or ``None`` if runs do not help.
+
+    Adjacent values only count as equal when they really are, so a run never
+    mixes groups; at worst a group is split into several runs.
+    """
+    rows = len(frame)
+    starts = np.zeros(rows, dtype=bool)
+    if rows == 0:
+        return np.empty(0, dtype=np.int64)
+    starts[0] = True
+    for column in join_left:
+        series = frame[column]
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            values = series.cat.codes.to_numpy()
+            starts[1:] |= values[1:] != values[:-1]
+            continue
+        values = series.to_numpy()
+        try:
+            changed = values[1:] != values[:-1]
+        except TypeError:
+            changed = None
+        if not isinstance(changed, np.ndarray) or changed.dtype != np.bool_:
+            changed = series.ne(series.shift()).to_numpy(dtype=bool, na_value=True)[1:]
+        starts[1:] |= changed
+    run_starts = np.flatnonzero(starts)
+    # Unsorted keys give about one run per row; plain grouping is then cheaper.
+    if len(run_starts) > rows // 2:
+        return None
+    return run_starts
+
+
+def _expand_runs(run_ids: np.ndarray, run_starts: np.ndarray, rows: int) -> np.ndarray:
+    return np.repeat(run_ids, np.diff(np.append(run_starts, rows)))
 
 
 def polars_group_ids(target: Any, data: Any, join_left: List[str]) -> Tuple[np.ndarray, np.ndarray]:
@@ -81,18 +138,27 @@ def decode(codes: np.ndarray, uniques: np.ndarray) -> np.ndarray:
     return result
 
 
-def _sort_by_group(ids: np.ndarray, n_groups: int) -> Tuple[np.ndarray, np.ndarray]:
+def _sort_by_group(ids: np.ndarray, n_groups: int) -> Tuple[Any, np.ndarray]:
+    """Return the stable order of rows with a group (``None`` if already in order) and group offsets."""
+    offsets = np.zeros(n_groups + 1, dtype=np.int64)
+    if len(ids) == 0 or (ids[0] >= 0 and bool(np.all(ids[1:] >= ids[:-1]))):
+        np.cumsum(np.bincount(ids, minlength=n_groups), out=offsets[1:])
+        return None, offsets
     order = np.argsort(ids, kind="stable")
     order = order[np.searchsorted(ids[order], 0) :]
-    offsets = np.zeros(n_groups + 1, dtype=np.int64)
     np.cumsum(np.bincount(ids[order], minlength=n_groups), out=offsets[1:])
     return order, offsets
 
 
-def _stack(columns: Sequence[np.ndarray], order: np.ndarray, dtype: Any) -> np.ndarray:
-    if not columns:
-        return np.empty((0, len(order)), dtype=dtype)
-    return np.ascontiguousarray(np.vstack([column[order] for column in columns]), dtype=dtype)
+def _take(values: np.ndarray, order: Any) -> np.ndarray:
+    return values if order is None else values[order]
+
+
+def _stack(columns: Sequence[np.ndarray], order: Any, rows: int, dtype: Any) -> np.ndarray:
+    stacked = np.empty((len(columns), rows), dtype=dtype)
+    for position, column in enumerate(columns):
+        stacked[position] = _take(column, order)
+    return stacked
 
 
 def merge_groups(
@@ -123,13 +189,15 @@ def merge_groups(
 
     target_order, target_offsets = _sort_by_group(target_ids, n_groups)
     data_order, data_offsets = _sort_by_group(data_ids, n_groups)
-    sorted_target_starts = np.ascontiguousarray(target_starts[target_order], dtype=np.float64)
-    sorted_target_ends = np.ascontiguousarray(target_ends[target_order], dtype=np.float64)
-    sorted_data_starts = np.ascontiguousarray(data_starts[data_order], dtype=np.float64)
-    sorted_data_ends = np.ascontiguousarray(data_ends[data_order], dtype=np.float64)
-    sorted_original = np.ascontiguousarray(original_indices[data_order], dtype=np.int64)
-    numeric_matrix = _stack(numeric_values, data_order, np.float64)
-    category_matrix = _stack(category_codes, data_order, np.int64)
+    n_sorted_targets = int(target_offsets[-1])
+    n_sorted_data = int(data_offsets[-1])
+    sorted_target_starts = np.ascontiguousarray(_take(target_starts, target_order), dtype=np.float64)
+    sorted_target_ends = np.ascontiguousarray(_take(target_ends, target_order), dtype=np.float64)
+    sorted_data_starts = np.ascontiguousarray(_take(data_starts, data_order), dtype=np.float64)
+    sorted_data_ends = np.ascontiguousarray(_take(data_ends, data_order), dtype=np.float64)
+    sorted_original = np.ascontiguousarray(_take(original_indices, data_order), dtype=np.int64)
+    numeric_matrix = _stack(numeric_values, data_order, n_sorted_data, np.float64)
+    category_matrix = _stack(category_codes, data_order, n_sorted_data, np.int64)
     agg_type_array = np.asarray(agg_types, dtype=np.int64)
     percentile_array = np.asarray(percentiles, dtype=np.float64)
 
@@ -149,8 +217,8 @@ def merge_groups(
             category_matrix,
             n_threads,
         )
-        numeric_rows = np.asarray(numeric).reshape(len(target_order), len(numeric_values)).T
-        categorical_rows = np.asarray(categorical).reshape(len(target_order), len(category_codes)).T
+        numeric_rows = np.asarray(numeric).reshape(n_sorted_targets, len(numeric_values)).T
+        categorical_rows = np.asarray(categorical).reshape(n_sorted_targets, len(category_codes)).T
     else:
         numeric_rows, categorical_rows = _merge_groups_python(
             sorted_target_starts,
@@ -165,6 +233,8 @@ def merge_groups(
             percentile_array,
             category_matrix,
         )
+    if target_order is None:
+        return np.ascontiguousarray(numeric_rows), np.ascontiguousarray(categorical_rows)
     numeric_out[:, target_order] = numeric_rows
     categorical_out[:, target_order] = categorical_rows
     return numeric_out, categorical_out
