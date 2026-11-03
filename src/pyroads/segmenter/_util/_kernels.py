@@ -384,3 +384,39 @@ def overlay_events(
         last_true = current_true
         last_slk = current_slk
     return tuple(np.asarray(values) for values in output)
+
+
+def overlay_events_batch(
+    event_measure_true: npt.NDArray[np.float64],
+    event_measure_slk: npt.NDArray[np.float64],
+    event_type: npt.NDArray[np.int64],
+    event_df_num: npt.NDArray[np.int64],
+    event_original_index: npt.NDArray[np.int64],
+    group_offsets: npt.NDArray[np.int64],
+) -> Any:
+    """Run :func:`overlay_events` for every group of events.
+
+    Group ``g`` is ``group_offsets[g]:group_offsets[g + 1]``. Returns the six
+    result arrays for all groups concatenated, plus row offsets per group.
+    """
+    arrays = (
+        np.ascontiguousarray(event_measure_true, dtype=np.float64),
+        np.ascontiguousarray(event_measure_slk, dtype=np.float64),
+        np.ascontiguousarray(event_type, dtype=np.int64),
+        np.ascontiguousarray(event_df_num, dtype=np.int64),
+        np.ascontiguousarray(event_original_index, dtype=np.int64),
+    )
+    if _rust_native is not None:
+        return _rust_native.overlay_events_batch(*arrays, np.ascontiguousarray(group_offsets, dtype=np.int64))
+    parts = [
+        overlay_events(*(array[start:end] for array in arrays))
+        for start, end in zip(group_offsets[:-1], group_offsets[1:])
+    ]
+    row_offsets = np.zeros(len(parts) + 1, dtype=np.int64)
+    np.cumsum([len(part[0]) for part in parts], out=row_offsets[1:])
+    dtypes = (np.float64, np.float64, np.float64, np.float64, np.int64, np.int64)
+    columns = tuple(
+        np.concatenate([np.asarray(part[column], dtype=dtype) for part in parts]) if parts else np.empty(0, dtype=dtype)
+        for column, dtype in enumerate(dtypes)
+    )
+    return (*columns, row_offsets)

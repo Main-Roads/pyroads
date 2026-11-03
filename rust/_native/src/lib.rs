@@ -499,7 +499,141 @@ fn longest_overlap_positions_grouped<'py>(
     Ok(PyArray1::from_vec(py, positions).unbind())
 }
 
+#[derive(Default)]
+struct OverlayRows {
+    true_from: Vec<f64>,
+    true_to: Vec<f64>,
+    slk_from: Vec<f64>,
+    slk_to: Vec<f64>,
+    original_index: Vec<i64>,
+    additional_index: Vec<i64>,
+}
+
+impl OverlayRows {
+    fn append(&mut self, other: OverlayRows) {
+        self.true_from.extend(other.true_from);
+        self.true_to.extend(other.true_to);
+        self.slk_from.extend(other.slk_from);
+        self.slk_to.extend(other.slk_to);
+        self.original_index.extend(other.original_index);
+        self.additional_index.extend(other.additional_index);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn into_python(
+        self,
+        py: Python<'_>,
+    ) -> (
+        Py<PyArray1<f64>>,
+        Py<PyArray1<f64>>,
+        Py<PyArray1<f64>>,
+        Py<PyArray1<f64>>,
+        Py<PyArray1<i64>>,
+        Py<PyArray1<i64>>,
+    ) {
+        (
+            PyArray1::from_vec(py, self.true_from).unbind(),
+            PyArray1::from_vec(py, self.true_to).unbind(),
+            PyArray1::from_vec(py, self.slk_from).unbind(),
+            PyArray1::from_vec(py, self.slk_to).unbind(),
+            PyArray1::from_vec(py, self.original_index).unbind(),
+            PyArray1::from_vec(py, self.additional_index).unbind(),
+        )
+    }
+}
+
+/// Sorted from/to events of two segmentations for one or more groups.
+/// `event_type` is 0 for a from event and 1 for a to event; `df_num` is 0 for
+/// the original segmentation and 1 for the additional one.
+struct OverlayEvents<'a> {
+    measure_true: &'a [f64],
+    measure_slk: &'a [f64],
+    event_type: &'a [i64],
+    df_num: &'a [i64],
+    original_index: &'a [i64],
+}
+
+impl<'a> OverlayEvents<'a> {
+    fn new(
+        measure_true: &'a [f64],
+        measure_slk: &'a [f64],
+        event_type: &'a [i64],
+        df_num: &'a [i64],
+        original_index: &'a [i64],
+    ) -> PyResult<Self> {
+        let count = measure_true.len();
+        if measure_slk.len() != count
+            || event_type.len() != count
+            || df_num.len() != count
+            || original_index.len() != count
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "overlay event arrays must have matching lengths",
+            ));
+        }
+        Ok(OverlayEvents {
+            measure_true,
+            measure_slk,
+            event_type,
+            df_num,
+            original_index,
+        })
+    }
+
+    /// Sweep events `start..end` and emit one row per interval covered by
+    /// either segmentation.
+    fn sweep(&self, start: usize, end: usize) -> OverlayRows {
+        let capacity = (end - start).saturating_sub(1);
+        let mut rows = OverlayRows {
+            true_from: Vec::with_capacity(capacity),
+            true_to: Vec::with_capacity(capacity),
+            slk_from: Vec::with_capacity(capacity),
+            slk_to: Vec::with_capacity(capacity),
+            original_index: Vec::with_capacity(capacity),
+            additional_index: Vec::with_capacity(capacity),
+        };
+        let mut original_index = -1_i64;
+        let mut additional_index = -1_i64;
+        let mut last_true = 0.0;
+        let mut last_slk = 0.0;
+
+        for row_index in start..end {
+            let current_true = self.measure_true[row_index];
+            let current_slk = self.measure_slk[row_index];
+            if row_index > start
+                && current_true - last_true > 0.0
+                && current_slk - last_slk > 0.0
+                && (original_index >= 0 || additional_index >= 0)
+            {
+                rows.true_from.push(last_true);
+                rows.true_to.push(current_true);
+                rows.slk_from.push(last_slk);
+                rows.slk_to.push(current_slk);
+                rows.original_index.push(original_index);
+                rows.additional_index.push(additional_index);
+            }
+
+            if self.event_type[row_index] == 0 {
+                if self.df_num[row_index] == 0 {
+                    original_index = self.original_index[row_index];
+                } else {
+                    additional_index = self.original_index[row_index];
+                }
+            } else if self.df_num[row_index] == 0 {
+                original_index = -1;
+            } else {
+                additional_index = -1;
+            }
+
+            last_true = current_true;
+            last_slk = current_slk;
+        }
+        rows
+    }
+}
+
 #[pyfunction]
+#[allow(clippy::type_complexity)]
 fn overlay_events<'py>(
     py: Python<'py>,
     event_measure_true: PyReadonlyArray1<'py, f64>,
@@ -515,74 +649,77 @@ fn overlay_events<'py>(
     Py<PyArray1<i64>>,
     Py<PyArray1<i64>>,
 )> {
-    let event_measure_true = event_measure_true.as_slice()?;
-    let event_measure_slk = event_measure_slk.as_slice()?;
-    let event_type = event_type.as_slice()?;
-    let event_df_num = event_df_num.as_slice()?;
-    let event_original_index = event_original_index.as_slice()?;
-    let event_count = event_measure_true.len();
-    if event_measure_slk.len() != event_count
-        || event_type.len() != event_count
-        || event_df_num.len() != event_count
-        || event_original_index.len() != event_count
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "overlay event arrays must have matching lengths",
-        ));
-    }
+    let events = OverlayEvents::new(
+        event_measure_true.as_slice()?,
+        event_measure_slk.as_slice()?,
+        event_type.as_slice()?,
+        event_df_num.as_slice()?,
+        event_original_index.as_slice()?,
+    )?;
+    Ok(events.sweep(0, events.measure_true.len()).into_python(py))
+}
 
-    let capacity = event_count.saturating_sub(1);
-    let mut result_true_from = Vec::with_capacity(capacity);
-    let mut result_true_to = Vec::with_capacity(capacity);
-    let mut result_slk_from = Vec::with_capacity(capacity);
-    let mut result_slk_to = Vec::with_capacity(capacity);
-    let mut result_original_index = Vec::with_capacity(capacity);
-    let mut result_additional_index = Vec::with_capacity(capacity);
-    let mut original_index = -1_i64;
-    let mut additional_index = -1_i64;
-    let mut last_true = 0.0;
-    let mut last_slk = 0.0;
+/// Sweep every group in one call, releasing the GIL. Returns the six arrays
+/// of `overlay_events` for all groups concatenated, plus `row_offsets`: the
+/// rows of group `g` are `row_offsets[g]..row_offsets[g + 1]`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn overlay_events_batch<'py>(
+    py: Python<'py>,
+    event_measure_true: PyReadonlyArray1<'py, f64>,
+    event_measure_slk: PyReadonlyArray1<'py, f64>,
+    event_type: PyReadonlyArray1<'py, i64>,
+    event_df_num: PyReadonlyArray1<'py, i64>,
+    event_original_index: PyReadonlyArray1<'py, i64>,
+    group_offsets: PyReadonlyArray1<'py, i64>,
+) -> PyResult<(
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+)> {
+    let events = OverlayEvents::new(
+        event_measure_true.as_slice()?,
+        event_measure_slk.as_slice()?,
+        event_type.as_slice()?,
+        event_df_num.as_slice()?,
+        event_original_index.as_slice()?,
+    )?;
+    let offsets = to_offsets("group_offsets", group_offsets.as_slice()?)?;
+    check_offsets("group_offsets", &offsets, events.measure_true.len())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
-    for row_index in 0..event_count {
-        let current_true = event_measure_true[row_index];
-        let current_slk = event_measure_slk[row_index];
-        if row_index > 0
-            && current_true - last_true > 0.0
-            && current_slk - last_slk > 0.0
-            && (original_index >= 0 || additional_index >= 0)
-        {
-            result_true_from.push(last_true);
-            result_true_to.push(current_true);
-            result_slk_from.push(last_slk);
-            result_slk_to.push(current_slk);
-            result_original_index.push(original_index);
-            result_additional_index.push(additional_index);
-        }
-
-        if event_type[row_index] == 0 {
-            if event_df_num[row_index] == 0 {
-                original_index = event_original_index[row_index];
-            } else {
-                additional_index = event_original_index[row_index];
-            }
-        } else if event_df_num[row_index] == 0 {
-            original_index = -1;
-        } else {
-            additional_index = -1;
-        }
-
-        last_true = current_true;
-        last_slk = current_slk;
-    }
-
+    let (rows, row_offsets) = py.detach(|| overlay_events_run(&events, &offsets));
+    let (true_from, true_to, slk_from, slk_to, original_index, additional_index) =
+        rows.into_python(py);
     Ok((
-        PyArray1::from_vec(py, result_true_from).unbind(),
-        PyArray1::from_vec(py, result_true_to).unbind(),
-        PyArray1::from_vec(py, result_slk_from).unbind(),
-        PyArray1::from_vec(py, result_slk_to).unbind(),
-        PyArray1::from_vec(py, result_original_index).unbind(),
-        PyArray1::from_vec(py, result_additional_index).unbind(),
+        true_from,
+        true_to,
+        slk_from,
+        slk_to,
+        original_index,
+        additional_index,
+        PyArray1::from_vec(py, row_offsets).unbind(),
     ))
+}
+
+fn overlay_events_run(events: &OverlayEvents, offsets: &[usize]) -> (OverlayRows, Vec<i64>) {
+    let groups = offsets.len().saturating_sub(1);
+    let parallel = groups > 1 && events.measure_true.len() >= PARALLEL_MIN_ITEMS;
+    let results = collect_indexed(groups, parallel, |group| {
+        events.sweep(offsets[group], offsets[group + 1])
+    });
+    let mut combined = OverlayRows::default();
+    let mut row_offsets = Vec::with_capacity(groups + 1);
+    row_offsets.push(0_i64);
+    for rows in results {
+        combined.append(rows);
+        row_offsets.push(combined.true_from.len() as i64);
+    }
+    (combined, row_offsets)
 }
 
 #[derive(Default)]
@@ -2296,6 +2433,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(longest_overlap_positions, m)?)?;
     m.add_function(wrap_pyfunction!(longest_overlap_positions_grouped, m)?)?;
     m.add_function(wrap_pyfunction!(overlay_events, m)?)?;
+    m.add_function(wrap_pyfunction!(overlay_events_batch, m)?)?;
     m.add_function(wrap_pyfunction!(cross_sections_batch, m)?)?;
     Ok(())
 }
@@ -2473,6 +2611,25 @@ mod tests {
         assert_eq!(tree.next_below(3, 6.0), 4);
         assert_eq!(tree.next_below(3, 1.0), 5);
         assert_eq!(tree.next_below(5, 100.0), 5);
+    }
+
+    #[test]
+    fn overlay_events_sweep_each_group_separately() {
+        // Group 0: original [0, 2], additional [1, 3]. Group 1: original [5, 6].
+        let measure = vec![0.0, 1.0, 2.0, 3.0, 5.0, 6.0];
+        let events = OverlayEvents {
+            measure_true: &measure,
+            measure_slk: &measure,
+            event_type: &[0, 0, 1, 1, 0, 1],
+            df_num: &[0, 1, 0, 1, 0, 0],
+            original_index: &[0, 0, 0, 0, 1, 1],
+        };
+        let (rows, row_offsets) = overlay_events_run(&events, &[0, 4, 6]);
+        assert_eq!(row_offsets, vec![0, 3, 4]);
+        assert_eq!(rows.true_from, vec![0.0, 1.0, 2.0, 5.0]);
+        assert_eq!(rows.true_to, vec![1.0, 2.0, 3.0, 6.0]);
+        assert_eq!(rows.original_index, vec![0, 0, -1, 1]);
+        assert_eq!(rows.additional_index, vec![-1, 0, 0, -1]);
     }
 
     #[test]
