@@ -66,3 +66,21 @@ def test_segment_by_categories_and_slk_discontinuities():
     )
 
     assert actual_result.compare(expected_result).empty
+
+def test_segment_order_matches_pandas_sort_with_many_high_cardinality_categories():
+    import numpy as np
+    import pandas as pd
+    from pyroads.segmenter import segment_by_categories_and_slk_discontinuities
+
+    rng = np.random.default_rng(0)
+    rows = 200_000
+    # The product of the category cardinalities overflows int64, which
+    # exercises the re-ranking of the combined key.
+    data = pd.DataFrame({name: rng.integers(0, 60_000, rows) for name in ("a", "b", "c", "d")})
+    data["d"] = data["d"].astype(str)
+    data.loc[::97, "b"] = None
+    data["slk_from"] = rng.integers(0, 50, rows) * 0.1
+    data["slk_to"] = data["slk_from"] + 0.1
+    result = segment_by_categories_and_slk_discontinuities(data, ["a", "b", "c", "d"], ("slk_from", "slk_to"))
+    expected_order = data.sort_values(by=["a", "b", "c", "d", "slk_from"]).index
+    assert result.index.equals(expected_order)
