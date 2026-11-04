@@ -104,7 +104,16 @@ def polars_group_ids(target: Any, data: Any, join_left: List[str]) -> Tuple[np.n
         .then(pl.lit(-1, dtype=pl.Int64))
         .otherwise(pl.struct(join_left).rank("dense").cast(pl.Int64) - 1)
     )
-    ids = keys.select(group_id.alias("id")).to_series().to_numpy().astype(np.int64, copy=False)
+    # Rows usually come grouped. A dense rank depends only on the distinct
+    # keys, so ranking the first row of each run of equal keys and repeating
+    # it gives the same ids while sorting far fewer rows.
+    run_id = keys.select(pl.struct(join_left).rle_id()).to_series()
+    if keys.height and 2 * (int(run_id[-1]) + 1) <= keys.height:
+        run_heads = keys.filter(run_id.is_first_distinct())
+        run_ids = run_heads.select(group_id.alias("id")).to_series().to_numpy().astype(np.int64, copy=False)
+        ids = run_ids[run_id.to_numpy()]
+    else:
+        ids = keys.select(group_id.alias("id")).to_series().to_numpy().astype(np.int64, copy=False)
     return ids[: target.height], ids[target.height :]
 
 

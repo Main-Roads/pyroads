@@ -53,3 +53,23 @@ def test_group_ids_with_long_runs_match_concat_ngroup():
     actual = _grouped.pandas_group_ids(target, data, ["road", "cwy"])
     np.testing.assert_array_equal(actual[0], expected[0])
     np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("kind", ["sorted", "unsorted", "nullable", "float"])
+@pytest.mark.parametrize("keys", [["road"], ["road", "cwy"], ["road", "cwy", "lane"]])
+def test_polars_group_ids_match_dense_rank(kind, keys):
+    pl = pytest.importorskip("polars")
+    for seed in range(3):
+        frames = []
+        for rows, offset in ((300, 0), (2000, 10)):
+            frame = _frames(kind, rows, seed + offset)
+            if kind != "unsorted":
+                frame = frame.sort_values(keys, kind="stable", na_position="last")
+            frames.append(pl.from_pandas(frame.reset_index(drop=True)))
+        target, data = frames
+        combined = pl.concat([target.select(keys), data.select(keys)], how="vertical_relaxed")
+        missing = combined.select(pl.any_horizontal([pl.col(key).is_null() for key in keys])).to_series().to_numpy()
+        rank = combined.select(pl.struct(keys).rank("dense")).to_series().to_numpy().astype(np.int64) - 1
+        expected = np.where(missing, -1, rank)
+        actual = np.concatenate(_grouped.polars_group_ids(target, data, keys))
+        np.testing.assert_array_equal(actual, expected)
