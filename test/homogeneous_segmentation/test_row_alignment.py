@@ -55,3 +55,12 @@ def test_row_longer_than_maximum_does_not_loop_forever(method):
     result = method(data, ("from", "to"), ["value"], (0.05, 1.0))
     assert len(result) == 4
     assert result.is_monotonic_increasing
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_polars_input_with_missing_values_returns_nulls(method):
+    pl = pytest.importorskip("polars")
+    data = pl.DataFrame({"from": [0.0, 10, 20, 30, 40, 50], "to": [10.0, 20, 30, 40, 50, 60], "value": [1.0, None, 3, 4, 5, 6]})
+    result = method(data, ("from", "to"), ["value"], (10, 30))
+    assert isinstance(result, pl.Series)
+    assert result.null_count() == 1 and result[1] is None

@@ -1755,9 +1755,27 @@ fn merge_groups<'py>(
         .iter()
         .map(|column| column.as_slice())
         .collect::<Result<Vec<_>, _>>()?;
-    if target_ids.len() != target_starts.len() || data_ids.len() != data_starts.len() {
+    // Check lengths before reordering, since gathering indexes every array by row.
+    let n_targets = target_ids.len();
+    let n_data = data_ids.len();
+    if target_starts.len() != n_targets || target_ends.len() != n_targets {
         return Err(pyo3::exceptions::PyValueError::new_err(
-            "group id arrays must match their interval arrays",
+            "target id and interval arrays must have matching lengths",
+        ));
+    }
+    if data_starts.len() != n_data
+        || data_ends.len() != n_data
+        || original_indices.len() != n_data
+        || numeric_inputs.iter().any(|column| column.len() != n_data)
+        || category_inputs.iter().any(|column| column.len() != n_data)
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "data id, interval, index and value arrays must have matching lengths",
+        ));
+    }
+    if numeric_inputs.len() != agg_types.len() || percentiles.len() != agg_types.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "numeric values, agg_types and percentiles must have one entry per action",
         ));
     }
 

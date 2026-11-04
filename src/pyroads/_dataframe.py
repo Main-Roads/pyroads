@@ -83,7 +83,10 @@ def _to_polars(value: Any, pl: Any) -> Any:
         return pl.DataFrame(columns)
     if isinstance(value, pd.Series):
         values = _pandas_numpy_column(value)
-        return pl.Series(values if values is not None else value.tolist())
+        if values is None:
+            # Polars rejects pd.NA (from nullable dtypes such as Int64); use None.
+            values = [None if item is pd.NA else item for item in value.tolist()]
+        return pl.Series(values)
     if isinstance(value, tuple):
         return tuple(_to_polars(item, pl) for item in value)
     if isinstance(value, list):
