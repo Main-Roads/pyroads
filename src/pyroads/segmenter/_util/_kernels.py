@@ -399,17 +399,21 @@ def overlay_events_batch(
     Group ``g`` is ``group_offsets[g]:group_offsets[g + 1]``. Returns the six
     result arrays for all groups concatenated, plus row offsets per group.
     """
-    arrays = (
-        np.ascontiguousarray(event_measure_true, dtype=np.float64),
-        np.ascontiguousarray(event_measure_slk, dtype=np.float64),
-        np.ascontiguousarray(event_type, dtype=np.int64),
-        np.ascontiguousarray(event_df_num, dtype=np.int64),
-        np.ascontiguousarray(event_original_index, dtype=np.int64),
-    )
+    measure_true = np.ascontiguousarray(event_measure_true, dtype=np.float64)
+    measure_slk = np.ascontiguousarray(event_measure_slk, dtype=np.float64)
+    types = np.ascontiguousarray(event_type, dtype=np.int64)
+    df_num = np.ascontiguousarray(event_df_num, dtype=np.int64)
+    original_index = np.ascontiguousarray(event_original_index, dtype=np.int64)
     if _rust_native is not None:
-        return _rust_native.overlay_events_batch(*arrays, np.ascontiguousarray(group_offsets, dtype=np.int64))
+        return _rust_native.overlay_events_batch(
+            measure_true, measure_slk, types, df_num, original_index,
+            np.ascontiguousarray(group_offsets, dtype=np.int64),
+        )
     parts = [
-        overlay_events(*(array[start:end] for array in arrays))
+        overlay_events(
+            measure_true[start:end], measure_slk[start:end], types[start:end],
+            df_num[start:end], original_index[start:end],
+        )
         for start, end in zip(group_offsets[:-1], group_offsets[1:])
     ]
     row_offsets = np.zeros(len(parts) + 1, dtype=np.int64)

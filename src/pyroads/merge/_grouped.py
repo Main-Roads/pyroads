@@ -8,7 +8,7 @@ in a single native call that releases the GIL and parallelises across groups.
 
 from __future__ import annotations
 
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Sequence, Tuple, cast
 
 import numpy as np
 import pandas as pd
@@ -26,8 +26,8 @@ def pandas_group_ids(
     target_runs = _run_starts(target, join_left)
     data_runs = _run_starts(data, join_left)
     if target_runs is None or data_runs is None:
-        keys = pd.concat([target[join_left], data[join_left]], ignore_index=True)
-        ids = _ngroup(keys, join_left)
+        keys = pd.concat([target.loc[:, join_left], data.loc[:, join_left]], ignore_index=True)
+        ids = _ngroup(cast(pd.DataFrame, keys), join_left)
         return ids[: len(target)], ids[len(target) :]
     # Rows in a run share their key, and each run's first row is where its
     # key appears first, so numbering run starts numbers every row.

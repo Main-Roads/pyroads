@@ -146,7 +146,7 @@ def _cross_sections_batch_numba(
                 break
             capacity = count
         outputs = [output[:count] for output in outputs]
-        outputs[4] = unique_paths[outputs[4]]
+        outputs[4] = unique_paths[np.asarray(outputs[4], dtype=np.int64)]
         outputs[5] = outputs[5] + source_offset
         if count:
             outputs[7] = outputs[7] + section_offset

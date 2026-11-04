@@ -122,7 +122,7 @@ def split_rows_by_segmentation(
         position[event_row],
         group_offsets,
     )
-    row_counts_per_group = np.diff(np.asarray(row_offsets))
+    row_counts_per_group = np.diff(np.asarray(row_offsets, dtype=np.int64))
     if row_counts_per_group.sum() == 0:
         result: Any = pandas.DataFrame(
             {column: [] for column in [*categories, *measure_slk, *measure_true, name_original_index, name_additional_index]}
