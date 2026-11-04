@@ -55,18 +55,36 @@ where
     }
 }
 
+/// Reused `(value, weight)` pairs and coordinates for `weighted_percentile`.
+type PercentileScratch = (Vec<(f64, f64)>, Vec<f64>);
+
+thread_local! {
+    static PERCENTILE_SCRATCH: std::cell::RefCell<PercentileScratch> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 fn weighted_percentile(values: &[f64], weights: &[f64], percentile: f64) -> f64 {
-    let mut pairs: Vec<(f64, f64)> = values
-        .iter()
-        .zip(weights.iter())
-        .filter_map(|(&value, &weight)| {
-            if value.is_nan() || weight <= 0.0 {
-                None
-            } else {
-                Some((value, weight))
-            }
-        })
-        .collect();
+    PERCENTILE_SCRATCH.with(|scratch| {
+        let (pairs, coordinates) = &mut *scratch.borrow_mut();
+        weighted_percentile_with(values, weights, percentile, pairs, coordinates)
+    })
+}
+
+fn weighted_percentile_with(
+    values: &[f64],
+    weights: &[f64],
+    percentile: f64,
+    pairs: &mut Vec<(f64, f64)>,
+    coordinates: &mut Vec<f64>,
+) -> f64 {
+    pairs.clear();
+    pairs.extend(
+        values
+            .iter()
+            .zip(weights.iter())
+            .filter(|&(&value, &weight)| !(value.is_nan() || weight <= 0.0))
+            .map(|(&value, &weight)| (value, weight)),
+    );
     if pairs.is_empty() {
         return f64::NAN;
     }
@@ -74,7 +92,8 @@ fn weighted_percentile(values: &[f64], weights: &[f64], percentile: f64) -> f64 
         return pairs[0].0;
     }
     pairs.sort_unstable_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
-    let mut coordinates = vec![0.0; pairs.len()];
+    coordinates.clear();
+    coordinates.resize(pairs.len(), 0.0);
     let mut cumulative = 0.0;
     for index in 1..pairs.len() {
         cumulative += (pairs[index - 1].1 + pairs[index].1) * 0.5;
@@ -84,7 +103,7 @@ fn weighted_percentile(values: &[f64], weights: &[f64], percentile: f64) -> f64 
     if total <= 0.0 {
         return pairs[pairs.len() - 1].0;
     }
-    for coordinate in &mut coordinates {
+    for coordinate in coordinates.iter_mut() {
         *coordinate /= total;
     }
     if percentile <= coordinates[0] {
@@ -1864,6 +1883,8 @@ where
     }
 }
 
+/// Reference implementation kept to test `linspace_steps_emit` against.
+#[cfg(test)]
 fn linspace_steps_impl(
     measure_from: f64,
     measure_to: f64,
@@ -1903,6 +1924,62 @@ fn linspace_steps_impl(
     result
 }
 
+/// Emit the values of `linspace_steps_impl` one at a time without allocating.
+fn linspace_steps_emit(
+    measure_from: f64,
+    measure_to: f64,
+    multiples: f64,
+    minimum_length: f64,
+    mut emit: impl FnMut(f64),
+) {
+    if measure_from > measure_to {
+        return;
+    }
+    let left = (measure_from / multiples).ceil();
+    let right = (measure_to / multiples).floor();
+    if right < left {
+        emit(measure_from);
+        emit(measure_to);
+        return;
+    }
+    let count = (right - left) as usize;
+    let grid = |index: usize| (index as f64 + left) * multiples;
+    let mut first = grid(0);
+    let mut prepend = false;
+    if first != measure_from {
+        if ((first - measure_from) * 1e6).round() / 1e6 < minimum_length {
+            first = measure_from;
+        } else {
+            prepend = true;
+        }
+    }
+    let last = if count == 0 { first } else { grid(count) };
+    let (mut replace_last, mut append) = (false, false);
+    if last != measure_to {
+        if ((measure_to - last) * 1e6).round() / 1e6 < minimum_length {
+            replace_last = true;
+        } else {
+            append = true;
+        }
+    }
+    if prepend {
+        emit(measure_from);
+    }
+    for index in 0..=count {
+        let value = if index == count && replace_last {
+            measure_to
+        } else if index == 0 {
+            first
+        } else {
+            grid(index)
+        };
+        emit(value);
+    }
+    if append {
+        emit(measure_to);
+    }
+}
+
 #[pyfunction]
 fn linspace_steps_batch<'py>(
     py: Python<'py>,
@@ -1921,21 +1998,29 @@ fn linspace_steps_batch<'py>(
             "linspace batch arrays must have matching lengths",
         ));
     }
-    let rows: Vec<Vec<f64>> = collect_indexed(count, count >= PARALLEL_MIN_ITEMS, |index| {
-        linspace_steps_impl(
+    let row = |index: usize, emit: &mut dyn FnMut(f64)| {
+        linspace_steps_emit(
             measure_from[index],
             measure_to[index],
             multiples[index],
             minimum_lengths[index],
+            emit,
         )
+    };
+    let (values, offsets) = py.detach(|| {
+        let counts: Vec<usize> = collect_indexed(count, count >= PARALLEL_MIN_ITEMS, |index| {
+            let mut steps = 0;
+            row(index, &mut |_| steps += 1);
+            steps
+        });
+        fill_rows(&counts, |index, slice: &mut [f64]| {
+            let mut position = 0;
+            row(index, &mut |value| {
+                slice[position] = value;
+                position += 1;
+            });
+        })
     });
-    let mut values = Vec::new();
-    let mut offsets = Vec::with_capacity(count + 1);
-    offsets.push(0_i64);
-    for row in rows {
-        values.extend(row);
-        offsets.push(values.len() as i64);
-    }
     Ok((
         PyArray1::from_vec(py, values).unbind(),
         PyArray1::from_vec(py, offsets).unbind(),
@@ -2889,6 +2974,39 @@ mod tests {
                     .all(|&split| split > 0 && split < lengths.len())
             );
             assert!(!splits.is_empty());
+        }
+    }
+
+    #[test]
+    fn linspace_steps_emit_matches_the_allocating_version() {
+        let mut seed = 3_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as f64 / (1_u64 << 31) as f64
+        };
+        for case in 0..20_000 {
+            let start = (next() * 1000.0 * 1000.0).round() / 1000.0;
+            let end = if case % 50 == 0 {
+                start
+            } else {
+                start + (next() * 3.0 * 1000.0).round() / 1000.0
+            };
+            let multiples = [0.1, 0.25, 0.5, 1.0][case % 4];
+            let minimum = [0.0, 0.05, 0.3][case % 3];
+            let mut streamed = Vec::new();
+            linspace_steps_emit(start, end, multiples, minimum, |value| streamed.push(value));
+            let expected = linspace_steps_impl(start, end, multiples, minimum);
+            assert_eq!(
+                streamed.len(),
+                expected.len(),
+                "{start} {end} {multiples} {minimum}"
+            );
+            for (left, right) in streamed.iter().zip(&expected) {
+                assert!(
+                    left.to_bits() == right.to_bits(),
+                    "{start} {end} {multiples} {minimum}"
+                );
+            }
         }
     }
 
