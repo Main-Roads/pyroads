@@ -6,7 +6,9 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-from ._optimal_bisections import optimal_bisections
+from ._cumulative_p import cumulative_p
+from ._cumulative_q import cumulative_q
+from ._optimal_bisections import _rust_native, optimal_bisections
 
 
 def segment_ids_by_iterative_bisection(
@@ -60,10 +62,33 @@ def segment_ids_by_iterative_bisection(
         ) + start
         return splits[(splits > start) & (splits < end)]
 
+    segment_lengths = _SegmentLengths(length_series)
+    native_splits = getattr(_rust_native, "homogeneous_splits", None)
+    if (
+        native_splits is not None
+        and segment_lengths.prefix is not None
+        and cumulative_split_statistic in (cumulative_p, cumulative_q)
+        and row_count >= 2
+    ):
+        # Each segment's bisection depends only on its own rows, so the
+        # native kernel bisects parts recursively (in parallel) and reaches
+        # the same splits as the loop below.
+        splits = native_splits(
+            np.ascontiguousarray(variables, dtype=np.float64),
+            np.ascontiguousarray(length, dtype=np.float64),
+            segment_lengths.prefix,
+            float(min_allowed_length),
+            float(max_allowed_length),
+            0 if cumulative_split_statistic is cumulative_p else 1,
+            0 if goal == "min" else 1,
+        )
+        boundaries = np.concatenate([[0], np.asarray(splits, dtype=np.int64), [row_count]])
+        segment_id = np.repeat(np.arange(len(boundaries) - 1, dtype=np.int64), np.diff(boundaries)) + 1
+        return _aligned(data, positions, segment_id)
+
     # Boundaries are the row positions where segments start, plus the row
     # count. Every segment longer than the maximum is bisected again until
     # none are left; a segment that cannot be split is kept as it is.
-    segment_lengths = _SegmentLengths(length_series)
     boundaries = np.concatenate([[0], bisect(0, row_count), [row_count]]).astype(np.int64)
     segment_length = segment_lengths(boundaries, np.arange(len(boundaries) - 1))
     unsplittable = np.zeros(len(boundaries) - 1, dtype=bool)
@@ -103,18 +128,18 @@ class _SegmentLengths:
     def __init__(self, length: pd.Series):
         self._length = length
         values = length.to_numpy(dtype=np.float64)
-        self._prefix: npt.NDArray[np.int64] | None = None
+        self.prefix: npt.NDArray[np.int64] | None = None
         if np.isfinite(values).all() and np.abs(values).sum() * self._UNITS < 2.0**52:
             units = np.rint(values * self._UNITS).astype(np.int64)
-            self._prefix = np.concatenate([[0], np.cumsum(units)])
+            self.prefix = np.concatenate([[0], np.cumsum(units)])
 
     def __call__(self, boundaries: npt.NDArray[np.int64], segments: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
         if len(segments) == 0:
             return np.empty(0, dtype=np.float64)
         starts = boundaries[segments]
         ends = boundaries[segments + 1]
-        if self._prefix is not None:
-            return np.round((self._prefix[ends] - self._prefix[starts]) / self._UNITS, 10)
+        if self.prefix is not None:
+            return np.round((self.prefix[ends] - self.prefix[starts]) / self._UNITS, 10)
         counts = ends - starts
         rows = np.repeat(starts - np.cumsum(counts) + counts, counts) + np.arange(counts.sum())
         labels = np.repeat(np.arange(len(segments)), counts)

@@ -2054,20 +2054,12 @@ fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
         return Vec::new();
     }
     let n = data.len() - 1;
-    let mut left_sum = vec![0.0; n];
+    // Right-hand sums need a backward pass; left-hand sums are accumulated
+    // in the forward pass that evaluates the statistic, in the same order.
     let mut right_sum = vec![0.0; n];
-    let mut left_square_sum = vec![0.0; n];
     let mut right_square_sum = vec![0.0; n];
     let mut sum = 0.0;
     let mut square_sum = 0.0;
-    for index in 0..n {
-        sum += data[index];
-        square_sum += data[index] * data[index];
-        left_sum[index] = sum;
-        left_square_sum[index] = square_sum;
-    }
-    sum = 0.0;
-    square_sum = 0.0;
     for index in (0..n).rev() {
         let data_index = index + 1;
         sum += data[data_index];
@@ -2075,57 +2067,62 @@ fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
         right_sum[index] = sum;
         right_square_sum[index] = square_sum;
     }
+    let mut result = Vec::with_capacity(n);
+    let mut left_sum = 0.0;
+    let mut left_square_sum = 0.0;
     if q_statistic {
         let total_sum: f64 = data.iter().sum();
         let total_square_sum: f64 = data.iter().map(|value| value * value).sum();
         let denominator = total_square_sum - total_sum * total_sum / data.len() as f64;
-        (0..n)
-            .map(|index| {
-                let left_n = (index + 1) as f64;
-                let right_n = (n - index) as f64;
-                1.0 - ((left_square_sum[index] - left_sum[index] * left_sum[index] / left_n)
+        for index in 0..n {
+            left_sum += data[index];
+            left_square_sum += data[index] * data[index];
+            let left_n = (index + 1) as f64;
+            let right_n = (n - index) as f64;
+            result.push(
+                1.0 - ((left_square_sum - left_sum * left_sum / left_n)
                     + (right_square_sum[index] - right_sum[index] * right_sum[index] / right_n))
-                    / denominator
-            })
-            .collect()
+                    / denominator,
+            );
+        }
     } else {
-        (0..n)
-            .map(|index| {
-                let left_n = (index + 1) as f64;
-                let right_n = (n - index) as f64;
-                let left =
-                    ((left_n * left_square_sum[index] / (left_sum[index] * left_sum[index]) - 1.0)
-                        * left_n
-                        / (left_n - 1.0))
-                        .sqrt();
-                let right = ((right_n * right_square_sum[index]
-                    / (right_sum[index] * right_sum[index])
-                    - 1.0)
+        for index in 0..n {
+            left_sum += data[index];
+            left_square_sum += data[index] * data[index];
+            let left_n = (index + 1) as f64;
+            let right_n = (n - index) as f64;
+            let left = ((left_n * left_square_sum / (left_sum * left_sum) - 1.0) * left_n
+                / (left_n - 1.0))
+                .sqrt();
+            let right =
+                ((right_n * right_square_sum[index] / (right_sum[index] * right_sum[index]) - 1.0)
                     * right_n
                     / (right_n - 1.0))
                     .sqrt();
-                (left + right) / 2.0
-            })
-            .collect()
+            result.push((left + right) / 2.0);
+        }
     }
+    result
 }
 
-fn cumulative_statistics(
-    variables: &[f64],
-    n_variables: usize,
-    n_values: usize,
-    q_statistic: bool,
-) -> Vec<Vec<f64>> {
+fn cumulative_statistics(rows: &[&[f64]], q_statistic: bool) -> Vec<Vec<f64>> {
+    let n_values = rows.first().map_or(0, |row| row.len());
     collect_indexed(
-        n_variables,
-        n_variables > 1 && n_variables * n_values >= PARALLEL_MIN_ELEMENTS,
-        |variable| {
-            cumulative_statistic(
-                &variables[variable * n_values..(variable + 1) * n_values],
-                q_statistic,
-            )
-        },
+        rows.len(),
+        rows.len() > 1 && rows.len() * n_values >= PARALLEL_MIN_ELEMENTS,
+        |variable| cumulative_statistic(rows[variable], q_statistic),
     )
+}
+
+/// Rows of a row-major `(n_rows, n_values)` matrix, restricted to `start..end`.
+fn matrix_rows(values: &[f64], n_values: usize, start: usize, end: usize) -> Vec<&[f64]> {
+    if n_values == 0 {
+        return Vec::new();
+    }
+    values
+        .chunks(n_values)
+        .map(|row| &row[start..end])
+        .collect()
 }
 
 #[pyfunction]
@@ -2154,7 +2151,8 @@ fn optimal_bisections_pq<'py>(
     if k.is_empty() {
         return Ok(PyArray1::from_vec(py, Vec::new()).unbind());
     }
-    let statistics = cumulative_statistics(variables, n_variables, n_values, statistic == 1);
+    let rows = matrix_rows(variables, n_values, 0, n_values);
+    let statistics = cumulative_statistics(&rows, statistic == 1);
     let mut objective = Vec::with_capacity(k.len().saturating_sub(1));
     for &index in k.iter().filter(|&&index| index > 0) {
         let mut total = 0.0;
@@ -2182,24 +2180,16 @@ fn optimal_bisections_pq<'py>(
     Ok(PyArray1::from_vec(py, result).unbind())
 }
 
-#[pyfunction]
-fn optimal_bisections_pq_full<'py>(
-    py: Python<'py>,
-    variables: PyReadonlyArray2<'py, f64>,
-    lengths: PyReadonlyArray1<'py, f64>,
+/// Positions where the mean P (`q_statistic == false`) or Q statistic over
+/// all variables is smallest (or largest when `maximize`), considering only
+/// splits that leave more than the minimum length on both sides.
+fn optimal_bisection_positions(
+    rows: &[&[f64]],
+    lengths: &[f64],
     minimum_segment_length: f64,
-    statistic: i64,
-    goal: i64,
-) -> PyResult<Py<PyArray1<i64>>> {
-    let variables_shape = variables.shape().to_vec();
-    let variables = variables.as_slice()?;
-    let lengths = lengths.as_slice()?;
-    if variables_shape.len() != 2 || variables_shape[1] < 2 || lengths.len() != variables_shape[1] {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "invalid optimal bisection input shapes",
-        ));
-    }
-
+    q_statistic: bool,
+    maximize: bool,
+) -> Vec<usize> {
     let n_values = lengths.len();
     let mut left = vec![0.0; n_values];
     let mut right = vec![0.0; n_values];
@@ -2227,17 +2217,17 @@ fn optimal_bisections_pq_full<'py>(
         }
     }
 
-    let n_variables = variables_shape[0];
+    let n_variables = rows.len();
     let k: Vec<usize> = k_mask
         .iter()
         .enumerate()
         .filter_map(|(index, &valid)| if valid != 0 { Some(index) } else { None })
         .collect();
     if k.is_empty() {
-        return Ok(PyArray1::from_vec(py, Vec::new()).unbind());
+        return Vec::new();
     }
 
-    let statistics = cumulative_statistics(variables, n_variables, n_values, statistic == 1);
+    let statistics = cumulative_statistics(rows, q_statistic);
     let mut objective = Vec::with_capacity(k.len().saturating_sub(1));
     for &index in k.iter().filter(|&&index| index > 0) {
         let mut sum = 0.0;
@@ -2246,22 +2236,175 @@ fn optimal_bisections_pq_full<'py>(
         }
         objective.push(sum / n_variables as f64);
     }
-    let best = if goal == 0 {
-        objective.iter().copied().fold(f64::INFINITY, f64::min)
-    } else {
+    let best = if maximize {
         objective.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        objective.iter().copied().fold(f64::INFINITY, f64::min)
     };
-    let result: Vec<i64> = objective
+    objective
         .iter()
         .enumerate()
         .filter_map(|(index, &value)| {
             if value == best {
-                Some((index + k[0]) as i64)
+                Some(index + k[0])
             } else {
                 None
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Inputs for bisecting rows until no segment is longer than the maximum.
+struct HomogeneousSplitter<'a> {
+    variables: &'a [f64],
+    lengths: &'a [f64],
+    /// Prefix sums of the row lengths in units of 1e-10.
+    length_units: &'a [i64],
+    minimum_segment_length: f64,
+    maximum_segment_length: f64,
+    q_statistic: bool,
+    maximize: bool,
+}
+
+impl HomogeneousSplitter<'_> {
+    /// Split positions strictly inside `start..end`.
+    fn bisect(&self, start: usize, end: usize) -> Vec<usize> {
+        if end - start < 2 {
+            return Vec::new();
+        }
+        let rows = matrix_rows(self.variables, self.lengths.len(), start, end);
+        optimal_bisection_positions(
+            &rows,
+            &self.lengths[start..end],
+            self.minimum_segment_length,
+            self.q_statistic,
+            self.maximize,
+        )
+        .into_iter()
+        .map(|position| position + start)
+        .filter(|&position| position > start && position < end)
+        .collect()
+    }
+
+    /// Length of `start..end` rounded to 10 decimals, as
+    /// `numpy.round(sum, 10)` gives for the exact sum.
+    fn too_long(&self, start: usize, end: usize) -> bool {
+        let units = (self.length_units[end] - self.length_units[start]) as f64;
+        let length = ((units / 1e10) * 1e10).round_ties_even() / 1e10;
+        length > self.maximum_segment_length
+    }
+
+    /// Bisect `start..end`, then every resulting part that is still too
+    /// long, until no part is too long or a part cannot be split.
+    fn split(&self, start: usize, end: usize, splits: &mut Vec<usize>) {
+        let positions = self.bisect(start, end);
+        if positions.is_empty() {
+            return;
+        }
+        let mut bounds = Vec::with_capacity(positions.len() + 2);
+        bounds.push(start);
+        bounds.extend(&positions);
+        bounds.push(end);
+        splits.extend(&positions);
+        let parts: Vec<(usize, usize)> = bounds
+            .windows(2)
+            .map(|window| (window[0], window[1]))
+            .filter(|&(part_start, part_end)| self.too_long(part_start, part_end))
+            .collect();
+        let large = end - start >= PARALLEL_MIN_ITEMS;
+        let nested: Vec<Vec<usize>> = if large && parts.len() > 1 {
+            parts
+                .par_iter()
+                .map(|&(part_start, part_end)| {
+                    let mut part_splits = Vec::new();
+                    self.split(part_start, part_end, &mut part_splits);
+                    part_splits
+                })
+                .collect()
+        } else {
+            parts
+                .iter()
+                .map(|&(part_start, part_end)| {
+                    let mut part_splits = Vec::new();
+                    self.split(part_start, part_end, &mut part_splits);
+                    part_splits
+                })
+                .collect()
+        };
+        for part_splits in nested {
+            splits.extend(part_splits);
+        }
+    }
+}
+
+/// Sorted split positions for homogeneous segmentation. All rows are
+/// bisected first; parts longer than the maximum are then bisected again.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn homogeneous_splits<'py>(
+    py: Python<'py>,
+    variables: PyReadonlyArray2<'py, f64>,
+    lengths: PyReadonlyArray1<'py, f64>,
+    length_units: PyReadonlyArray1<'py, i64>,
+    minimum_segment_length: f64,
+    maximum_segment_length: f64,
+    statistic: i64,
+    goal: i64,
+) -> PyResult<Py<PyArray1<i64>>> {
+    let shape = variables.shape().to_vec();
+    let splitter = HomogeneousSplitter {
+        variables: variables.as_slice()?,
+        lengths: lengths.as_slice()?,
+        length_units: length_units.as_slice()?,
+        minimum_segment_length,
+        maximum_segment_length,
+        q_statistic: statistic == 1,
+        maximize: goal != 0,
+    };
+    let n_values = splitter.lengths.len();
+    if shape.len() != 2 || shape[1] != n_values || splitter.length_units.len() != n_values + 1 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "invalid homogeneous segmentation input shapes",
+        ));
+    }
+    let splits = py.detach(|| {
+        let mut splits = Vec::new();
+        splitter.split(0, n_values, &mut splits);
+        splits.sort_unstable();
+        splits.into_iter().map(|position| position as i64).collect()
+    });
+    Ok(PyArray1::from_vec(py, splits).unbind())
+}
+
+#[pyfunction]
+fn optimal_bisections_pq_full<'py>(
+    py: Python<'py>,
+    variables: PyReadonlyArray2<'py, f64>,
+    lengths: PyReadonlyArray1<'py, f64>,
+    minimum_segment_length: f64,
+    statistic: i64,
+    goal: i64,
+) -> PyResult<Py<PyArray1<i64>>> {
+    let variables_shape = variables.shape().to_vec();
+    let variables = variables.as_slice()?;
+    let lengths = lengths.as_slice()?;
+    if variables_shape.len() != 2 || variables_shape[1] < 2 || lengths.len() != variables_shape[1] {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "invalid optimal bisection input shapes",
+        ));
+    }
+
+    let rows = matrix_rows(variables, lengths.len(), 0, lengths.len());
+    let result: Vec<i64> = optimal_bisection_positions(
+        &rows,
+        lengths,
+        minimum_segment_length,
+        statistic == 1,
+        goal != 0,
+    )
+    .into_iter()
+    .map(|position| position as i64)
+    .collect();
     Ok(PyArray1::from_vec(py, result).unbind())
 }
 
@@ -2362,6 +2505,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
+    m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;
     m.add_function(wrap_pyfunction!(segment_ids_by_discontinuity, m)?)?;
     m.add_function(wrap_pyfunction!(segment_ids_by_true_discontinuity, m)?)?;
     m.add_function(wrap_pyfunction!(fixed_segment_boundaries_batch, m)?)?;
@@ -2665,6 +2809,40 @@ mod tests {
             -1.0,
         );
         assert_eq!(scattered, vec![2.0, -1.0, 3.0, 1.0, 20.0, -1.0, 30.0, 10.0]);
+    }
+
+    #[test]
+    fn homogeneous_splitter_stops_at_unsplittable_parts() {
+        // Row 2 alone is longer than the maximum and cannot be split further.
+        let lengths = vec![0.1, 0.1, 10.0, 0.1];
+        let length_units: Vec<i64> = std::iter::once(0)
+            .chain(lengths.iter().scan(0_i64, |total, length| {
+                *total += (length * 1e10_f64).round() as i64;
+                Some(*total)
+            }))
+            .collect();
+        let variables = vec![1.0, 2.0, 3.0, 4.0];
+        for maximize in [false, true] {
+            let splitter = HomogeneousSplitter {
+                variables: &variables,
+                lengths: &lengths,
+                length_units: &length_units,
+                minimum_segment_length: 0.05,
+                maximum_segment_length: 1.0,
+                q_statistic: maximize,
+                maximize,
+            };
+            let mut splits = Vec::new();
+            splitter.split(0, lengths.len(), &mut splits);
+            splits.sort_unstable();
+            assert!(splits.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                splits
+                    .iter()
+                    .all(|&split| split > 0 && split < lengths.len())
+            );
+            assert!(!splits.is_empty());
+        }
     }
 
     #[test]
