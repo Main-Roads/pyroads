@@ -1451,11 +1451,10 @@ struct GroupedMerge<'a> {
     data_ends: &'a [f64],
     data_offsets: &'a [usize],
     original_indices: &'a [i64],
-    numeric_values: &'a [f64],
+    numeric_columns: Vec<&'a [f64]>,
     agg_types: &'a [i64],
     percentiles: &'a [f64],
-    category_codes: &'a [i64],
-    n_categorical: usize,
+    category_columns: Vec<&'a [i64]>,
 }
 
 impl GroupedMerge<'_> {
@@ -1469,10 +1468,20 @@ impl GroupedMerge<'_> {
         if self.data_ends.len() != n_data || self.original_indices.len() != n_data {
             return Err("data interval and index arrays must have matching lengths".into());
         }
-        if self.percentiles.len() != n_numeric || self.numeric_values.len() != n_numeric * n_data {
+        if self.percentiles.len() != n_numeric
+            || self.numeric_columns.len() != n_numeric
+            || self
+                .numeric_columns
+                .iter()
+                .any(|column| column.len() != n_data)
+        {
             return Err("numeric action arrays have inconsistent shapes".into());
         }
-        if self.category_codes.len() != self.n_categorical * n_data {
+        if self
+            .category_columns
+            .iter()
+            .any(|column| column.len() != n_data)
+        {
             return Err("category code array has an inconsistent shape".into());
         }
         if self.target_offsets.len() != self.data_offsets.len() {
@@ -1493,10 +1502,11 @@ impl GroupedMerge<'_> {
         let n_targets = self.target_starts.len();
         let n_numeric = self.agg_types.len();
         let mut numeric = vec![f64::NAN; n_targets * n_numeric];
-        let mut categorical = vec![-1_i64; n_targets * self.n_categorical];
+        let n_categorical = self.category_columns.len();
+        let mut categorical = vec![-1_i64; n_targets * n_categorical];
         let numeric_chunks = split_by_offsets(&mut numeric, self.target_offsets, n_numeric);
         let categorical_chunks =
-            split_by_offsets(&mut categorical, self.target_offsets, self.n_categorical);
+            split_by_offsets(&mut categorical, self.target_offsets, n_categorical);
         if parallel {
             numeric_chunks
                 .into_par_iter()
@@ -1541,7 +1551,7 @@ impl GroupedMerge<'_> {
         // the group's (target, data, overlap) pairs are never all held at once.
         let n_targets = target_last - target_first;
         let n_numeric = self.agg_types.len();
-        let n_data = self.data_starts.len();
+        let n_categorical = self.category_columns.len();
         let fill_block = |block_first: usize,
                           block_last: usize,
                           numeric_rows: &mut [f64],
@@ -1575,7 +1585,7 @@ impl GroupedMerge<'_> {
                 let target_length = target_ends[target] - target_starts[target];
                 let local = target - block_first;
                 for action in 0..n_numeric {
-                    let column = &self.numeric_values[action * n_data..(action + 1) * n_data];
+                    let column = self.numeric_columns[action];
                     values.clear();
                     values.extend(rows.iter().map(|&row| column[row]));
                     numeric_rows[local * n_numeric + action] = aggregate_target(
@@ -1588,9 +1598,8 @@ impl GroupedMerge<'_> {
                         self.percentiles[action],
                     );
                 }
-                for action in 0..self.n_categorical {
-                    let column = &self.category_codes[action * n_data..(action + 1) * n_data];
-                    categorical_rows[local * self.n_categorical + action] = keep_longest_code(
+                for (action, column) in self.category_columns.iter().enumerate() {
+                    categorical_rows[local * n_categorical + action] = keep_longest_code(
                         rows.iter()
                             .zip(&overlaps)
                             .map(|(&row, &overlap)| (column[row], overlap)),
@@ -1603,7 +1612,7 @@ impl GroupedMerge<'_> {
             let mut blocks: Vec<usize> = (0..n_targets).step_by(GROUP_TARGET_BLOCK).collect();
             blocks.push(n_targets);
             let numeric_blocks = split_by_offsets(numeric_out, &blocks, n_numeric);
-            let categorical_blocks = split_by_offsets(categorical_out, &blocks, self.n_categorical);
+            let categorical_blocks = split_by_offsets(categorical_out, &blocks, n_categorical);
             numeric_blocks
                 .into_par_iter()
                 .zip(categorical_blocks)
@@ -1633,67 +1642,226 @@ fn to_offsets(name: &str, offsets: &[i64]) -> PyResult<Vec<usize>> {
         .collect()
 }
 
-/// Merge every group in one call, releasing the GIL. `n_threads == 0` uses the global pool.
+/// Stable order of the rows with an id (`id >= 0`) grouped by id, and the
+/// group offsets into that order. The order is `None` when the rows are
+/// already grouped, so callers can use the inputs without copying.
+fn group_order(
+    name: &str,
+    ids: &[i64],
+    n_groups: usize,
+) -> Result<(Option<Vec<usize>>, Vec<usize>), String> {
+    let mut offsets = vec![0_usize; n_groups + 1];
+    let mut in_order = true;
+    let mut previous = 0_i64;
+    for &id in ids {
+        if id >= 0 {
+            if id as usize >= n_groups {
+                return Err(format!("{name} must be below n_groups ({n_groups})"));
+            }
+            offsets[id as usize + 1] += 1;
+        }
+        in_order &= id >= previous;
+        previous = id;
+    }
+    for group in 0..n_groups {
+        offsets[group + 1] += offsets[group];
+    }
+    if in_order {
+        return Ok((None, offsets));
+    }
+    let mut next = offsets[..n_groups].to_vec();
+    let mut order = vec![0_usize; offsets[n_groups]];
+    for (row, &id) in ids.iter().enumerate() {
+        if id >= 0 {
+            order[next[id as usize]] = row;
+            next[id as usize] += 1;
+        }
+    }
+    Ok((Some(order), offsets))
+}
+
+/// `values` in `order`, or `None` when no reordering is needed.
+fn gather<T: Copy + Send + Sync>(values: &[T], order: Option<&[usize]>) -> Option<Vec<T>> {
+    order.map(|order| {
+        if order.len() >= PARALLEL_MIN_ELEMENTS {
+            order.par_iter().map(|&row| values[row]).collect()
+        } else {
+            order.iter().map(|&row| values[row]).collect()
+        }
+    })
+}
+
+/// Merge every group in one call, releasing the GIL. Rows are labelled with
+/// group ids (-1 for no group) and need not be sorted. Returns row-major
+/// `(n_numeric, n_targets)` and `(n_categorical, n_targets)` results in target
+/// order; targets without a group or without overlaps get NaN / -1.
+/// `n_threads == 0` uses the global pool.
 #[pyfunction]
 #[pyo3(signature = (
-    target_starts, target_ends, target_offsets, data_starts, data_ends, data_offsets,
-    original_indices, numeric_values, agg_types, percentiles, category_codes, n_threads = 0
+    target_ids, target_starts, target_ends, data_ids, data_starts, data_ends,
+    original_indices, numeric_values, agg_types, percentiles, category_codes, n_groups,
+    n_threads = 0
 ))]
 #[allow(clippy::too_many_arguments)]
 fn merge_groups<'py>(
     py: Python<'py>,
+    target_ids: PyReadonlyArray1<'py, i64>,
     target_starts: PyReadonlyArray1<'py, f64>,
     target_ends: PyReadonlyArray1<'py, f64>,
-    target_offsets: PyReadonlyArray1<'py, i64>,
+    data_ids: PyReadonlyArray1<'py, i64>,
     data_starts: PyReadonlyArray1<'py, f64>,
     data_ends: PyReadonlyArray1<'py, f64>,
-    data_offsets: PyReadonlyArray1<'py, i64>,
     original_indices: PyReadonlyArray1<'py, i64>,
-    numeric_values: PyReadonlyArray2<'py, f64>,
+    numeric_values: Vec<PyReadonlyArray1<'py, f64>>,
     agg_types: PyReadonlyArray1<'py, i64>,
     percentiles: PyReadonlyArray1<'py, f64>,
-    category_codes: PyReadonlyArray2<'py, i64>,
+    category_codes: Vec<PyReadonlyArray1<'py, i64>>,
+    n_groups: usize,
     n_threads: usize,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i64>>)> {
-    let target_offsets = to_offsets("target_offsets", target_offsets.as_slice()?)?;
-    let data_offsets = to_offsets("data_offsets", data_offsets.as_slice()?)?;
-    let n_categorical = category_codes.shape()[0];
-    let merge = GroupedMerge {
-        target_starts: target_starts.as_slice()?,
-        target_ends: target_ends.as_slice()?,
-        target_offsets: &target_offsets,
-        data_starts: data_starts.as_slice()?,
-        data_ends: data_ends.as_slice()?,
-        data_offsets: &data_offsets,
-        original_indices: original_indices.as_slice()?,
-        numeric_values: numeric_values.as_slice()?,
-        agg_types: agg_types.as_slice()?,
-        percentiles: percentiles.as_slice()?,
-        category_codes: category_codes.as_slice()?,
-        n_categorical,
-    };
-    merge
-        .validate()
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let target_ids = target_ids.as_slice()?;
+    let target_starts = target_starts.as_slice()?;
+    let target_ends = target_ends.as_slice()?;
+    let data_ids = data_ids.as_slice()?;
+    let data_starts = data_starts.as_slice()?;
+    let data_ends = data_ends.as_slice()?;
+    let original_indices = original_indices.as_slice()?;
+    let agg_types = agg_types.as_slice()?;
+    let percentiles = percentiles.as_slice()?;
+    let numeric_inputs = numeric_values
+        .iter()
+        .map(|column| column.as_slice())
+        .collect::<Result<Vec<_>, _>>()?;
+    let category_inputs = category_codes
+        .iter()
+        .map(|column| column.as_slice())
+        .collect::<Result<Vec<_>, _>>()?;
+    if target_ids.len() != target_starts.len() || data_ids.len() != data_starts.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "group id arrays must match their interval arrays",
+        ));
+    }
 
+    let run = || -> Result<(Vec<f64>, Vec<i64>), String> {
+        let (target_order, target_offsets) = group_order("target_ids", target_ids, n_groups)?;
+        let (data_order, data_offsets) = group_order("data_ids", data_ids, n_groups)?;
+        let target_order = target_order.as_deref();
+        let data_order = data_order.as_deref();
+        let sorted_target_starts = gather(target_starts, target_order);
+        let sorted_target_ends = gather(target_ends, target_order);
+        let sorted_data_starts = gather(data_starts, data_order);
+        let sorted_data_ends = gather(data_ends, data_order);
+        let sorted_original = gather(original_indices, data_order);
+        let sorted_numeric: Vec<Option<Vec<f64>>> = numeric_inputs
+            .iter()
+            .map(|column| gather(column, data_order))
+            .collect();
+        let sorted_categories: Vec<Option<Vec<i64>>> = category_inputs
+            .iter()
+            .map(|column| gather(column, data_order))
+            .collect();
+        let merge = GroupedMerge {
+            target_starts: sorted_target_starts.as_deref().unwrap_or(target_starts),
+            target_ends: sorted_target_ends.as_deref().unwrap_or(target_ends),
+            target_offsets: &target_offsets,
+            data_starts: sorted_data_starts.as_deref().unwrap_or(data_starts),
+            data_ends: sorted_data_ends.as_deref().unwrap_or(data_ends),
+            data_offsets: &data_offsets,
+            original_indices: sorted_original.as_deref().unwrap_or(original_indices),
+            numeric_columns: sorted_numeric
+                .iter()
+                .zip(&numeric_inputs)
+                .map(|(sorted, &column)| sorted.as_deref().unwrap_or(column))
+                .collect(),
+            agg_types,
+            percentiles,
+            category_columns: sorted_categories
+                .iter()
+                .zip(&category_inputs)
+                .map(|(sorted, &column)| sorted.as_deref().unwrap_or(column))
+                .collect(),
+        };
+        merge.validate()?;
+        let (numeric_rows, categorical_rows) = merge.run();
+        Ok((
+            scatter_rows(
+                &numeric_rows,
+                agg_types.len(),
+                target_order,
+                target_ids.len(),
+                f64::NAN,
+            ),
+            scatter_rows(
+                &categorical_rows,
+                category_inputs.len(),
+                target_order,
+                target_ids.len(),
+                -1,
+            ),
+        ))
+    };
     let (numeric, categorical) = py
         .detach(|| {
             if n_threads == 0 {
-                Ok(merge.run())
+                run()
             } else {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(n_threads)
                     .build()
-                    .map(|pool| pool.install(|| merge.run()))
                     .map_err(|error| error.to_string())
+                    .and_then(|pool| pool.install(run))
             }
         })
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     Ok((
         PyArray1::from_vec(py, numeric).unbind(),
         PyArray1::from_vec(py, categorical).unbind(),
     ))
+}
+
+/// Turn row-major `(n_sorted_targets, width)` results into row-major
+/// `(width, n_targets)` in target order, filling targets without a group.
+fn scatter_rows<T: Copy + Send + Sync>(
+    rows: &[T],
+    width: usize,
+    order: Option<&[usize]>,
+    n_targets: usize,
+    missing: T,
+) -> Vec<T> {
+    let mut out = vec![missing; width * n_targets];
+    if width == 0 {
+        return out;
+    }
+    let sorted_targets = rows.len() / width;
+    for_each_indexed_mut_chunks(&mut out, n_targets, |column, out_column| {
+        for position in 0..sorted_targets {
+            let target = order.map_or(position, |order| order[position]);
+            out_column[target] = rows[position * width + column];
+        }
+    });
+    out
+}
+
+fn for_each_indexed_mut_chunks<T, F>(items: &mut [T], chunk_size: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
+{
+    if chunk_size == 0 {
+        return;
+    }
+    if items.len() >= PARALLEL_MIN_ELEMENTS {
+        items
+            .par_chunks_mut(chunk_size)
+            .enumerate()
+            .for_each(|(index, chunk)| f(index, chunk));
+    } else {
+        items
+            .chunks_mut(chunk_size)
+            .enumerate()
+            .for_each(|(index, chunk)| f(index, chunk));
+    }
 }
 
 fn linspace_steps_impl(
@@ -2228,6 +2396,14 @@ mod tests {
         n_categorical: usize,
     }
 
+    /// Split a row-major `(count, n)` matrix into its rows.
+    fn columns<T>(values: &[T], count: usize) -> Vec<&[T]> {
+        let width = values.len() / count.max(1);
+        (0..count)
+            .map(|row| &values[row * width..(row + 1) * width])
+            .collect()
+    }
+
     impl Owned {
         fn merge(&self) -> GroupedMerge<'_> {
             GroupedMerge {
@@ -2238,11 +2414,10 @@ mod tests {
                 data_ends: &self.data_ends,
                 data_offsets: &self.data_offsets,
                 original_indices: &self.original_indices,
-                numeric_values: &self.numeric_values,
+                numeric_columns: columns(&self.numeric_values, self.agg_types.len()),
                 agg_types: &self.agg_types,
                 percentiles: &self.percentiles,
-                category_codes: &self.category_codes,
-                n_categorical: self.n_categorical,
+                category_columns: columns(&self.category_codes, self.n_categorical),
             }
         }
     }
@@ -2470,6 +2645,26 @@ mod tests {
         for (left, right) in serial.0.iter().zip(&parallel.0) {
             assert!(left.to_bits() == right.to_bits(), "{left} != {right}");
         }
+    }
+
+    #[test]
+    fn group_order_is_a_stable_counting_sort() {
+        let (order, offsets) = group_order("ids", &[2, -1, 0, 2, 0, 1], 3).unwrap();
+        assert_eq!(order, Some(vec![2, 4, 5, 0, 3]));
+        assert_eq!(offsets, vec![0, 2, 3, 5]);
+        let (order, offsets) = group_order("ids", &[0, 0, 1, 2], 3).unwrap();
+        assert_eq!(order, None);
+        assert_eq!(offsets, vec![0, 2, 3, 4]);
+        assert!(group_order("ids", &[0, 3], 3).is_err());
+        // Rows 1, 0 and 2 of the sorted results go back to targets 3, 0, 2.
+        let scattered = scatter_rows(
+            &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0],
+            2,
+            Some(&[3, 0, 2]),
+            4,
+            -1.0,
+        );
+        assert_eq!(scattered, vec![2.0, -1.0, 3.0, 1.0, 20.0, -1.0, 30.0, 10.0]);
     }
 
     #[test]

@@ -197,9 +197,33 @@ def merge_groups(
     if n_groups == 0:
         return numeric_out, categorical_out
 
+    agg_type_array = np.asarray(agg_types, dtype=np.int64)
+    percentile_array = np.asarray(percentiles, dtype=np.float64)
+    native_merge = getattr(kernels._rust_native, "merge_groups", None)
+    if native_merge is not None:
+        # The native kernel groups, gathers and scatters back to target order itself.
+        numeric, categorical = native_merge(
+            np.ascontiguousarray(target_ids, dtype=np.int64),
+            np.ascontiguousarray(target_starts, dtype=np.float64),
+            np.ascontiguousarray(target_ends, dtype=np.float64),
+            np.ascontiguousarray(data_ids, dtype=np.int64),
+            np.ascontiguousarray(data_starts, dtype=np.float64),
+            np.ascontiguousarray(data_ends, dtype=np.float64),
+            np.ascontiguousarray(original_indices, dtype=np.int64),
+            [np.ascontiguousarray(values, dtype=np.float64) for values in numeric_values],
+            agg_type_array,
+            percentile_array,
+            [np.ascontiguousarray(codes, dtype=np.int64) for codes in category_codes],
+            n_groups,
+            n_threads,
+        )
+        return (
+            np.asarray(numeric).reshape(len(numeric_values), n_target),
+            np.asarray(categorical).reshape(len(category_codes), n_target),
+        )
+
     target_order, target_offsets = _sort_by_group(target_ids, n_groups)
     data_order, data_offsets = _sort_by_group(data_ids, n_groups)
-    n_sorted_targets = int(target_offsets[-1])
     n_sorted_data = int(data_offsets[-1])
     sorted_target_starts = np.ascontiguousarray(_take(target_starts, target_order), dtype=np.float64)
     sorted_target_ends = np.ascontiguousarray(_take(target_ends, target_order), dtype=np.float64)
@@ -208,41 +232,19 @@ def merge_groups(
     sorted_original = np.ascontiguousarray(_take(original_indices, data_order), dtype=np.int64)
     numeric_matrix = _stack(numeric_values, data_order, n_sorted_data, np.float64)
     category_matrix = _stack(category_codes, data_order, n_sorted_data, np.int64)
-    agg_type_array = np.asarray(agg_types, dtype=np.int64)
-    percentile_array = np.asarray(percentiles, dtype=np.float64)
-
-    native_merge = getattr(kernels._rust_native, "merge_groups", None)
-    if native_merge is not None:
-        numeric, categorical = native_merge(
-            sorted_target_starts,
-            sorted_target_ends,
-            target_offsets,
-            sorted_data_starts,
-            sorted_data_ends,
-            data_offsets,
-            sorted_original,
-            numeric_matrix,
-            agg_type_array,
-            percentile_array,
-            category_matrix,
-            n_threads,
-        )
-        numeric_rows = np.asarray(numeric).reshape(n_sorted_targets, len(numeric_values)).T
-        categorical_rows = np.asarray(categorical).reshape(n_sorted_targets, len(category_codes)).T
-    else:
-        numeric_rows, categorical_rows = _merge_groups_python(
-            sorted_target_starts,
-            sorted_target_ends,
-            target_offsets,
-            sorted_data_starts,
-            sorted_data_ends,
-            data_offsets,
-            sorted_original,
-            numeric_matrix,
-            agg_type_array,
-            percentile_array,
-            category_matrix,
-        )
+    numeric_rows, categorical_rows = _merge_groups_python(
+        sorted_target_starts,
+        sorted_target_ends,
+        target_offsets,
+        sorted_data_starts,
+        sorted_data_ends,
+        data_offsets,
+        sorted_original,
+        numeric_matrix,
+        agg_type_array,
+        percentile_array,
+        category_matrix,
+    )
     if target_order is None:
         return np.ascontiguousarray(numeric_rows), np.ascontiguousarray(categorical_rows)
     numeric_out[:, target_order] = numeric_rows
