@@ -53,12 +53,17 @@ jobs:
     strategy:
       matrix:
         platform:
+          # Linux images also ship PyPy, which pyo3 cannot build for, so name
+          # the supported CPython versions as the release workflow does.
           - runner: ubuntu-22.04
             target: x86_64
+            interpreters: --interpreter python3.10 python3.11 python3.12 python3.13
           - runner: ubuntu-22.04
             target: aarch64
+            interpreters: --interpreter python3.10 python3.11 python3.12 python3.13
           - runner: windows-latest
             target: x64
+            interpreters: --find-interpreter
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -68,7 +73,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --out dist ${{ matrix.platform.interpreters }}
           manylinux: auto
       - uses: actions/upload-artifact@v4
         with:
