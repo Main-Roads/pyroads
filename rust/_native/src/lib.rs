@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -117,15 +118,11 @@ fn aggregate_target(
 ) -> f64 {
     match agg_type {
         AGG_AVERAGE => {
-            let valid: Vec<f64> = values
-                .iter()
-                .copied()
-                .filter(|value| !value.is_nan())
-                .collect();
-            if valid.is_empty() {
+            let count = values.iter().filter(|value| !value.is_nan()).count();
+            if count == 0 {
                 f64::NAN
             } else {
-                valid.iter().sum::<f64>() / valid.len() as f64
+                values.iter().filter(|value| !value.is_nan()).sum::<f64>() / count as f64
             }
         }
         AGG_LENGTH_WEIGHTED_AVERAGE => {
@@ -235,32 +232,14 @@ fn aggregate_target(
             best_value
         }
         AGG_KEEP_LONGEST => {
-            let mut totals: Vec<(f64, f64, usize)> = Vec::new();
+            let mut totals = OverlapTotals::new();
             for (order, (&value, &overlap)) in values.iter().zip(overlaps).enumerate() {
-                if value.is_nan() {
-                    continue;
-                }
-                if let Some((_, total, _)) = totals
-                    .iter_mut()
-                    .find(|(candidate, _, _)| *candidate == value)
-                {
-                    *total += overlap;
-                } else {
-                    totals.push((value, overlap, order));
+                if !value.is_nan() {
+                    // Adding 0.0 maps -0.0 to 0.0, which compare equal.
+                    totals.add((value + 0.0).to_bits(), value, overlap, order);
                 }
             }
-            let mut best_value = f64::NAN;
-            let mut best_total = -1.0;
-            let mut best_order = usize::MAX;
-            for (value, total, order) in totals {
-                let tied = (total - best_total).abs() <= 1e-8 + 1e-5 * best_total.abs();
-                if total > best_total || (tied && order < best_order) {
-                    best_value = value;
-                    best_total = total;
-                    best_order = order;
-                }
-            }
-            best_value
+            totals.best().unwrap_or(f64::NAN)
         }
         _ => f64::NAN,
     }
@@ -1059,39 +1038,49 @@ impl StartMinTree {
 /// Consecutive non-overlapping candidates scanned before jumping with the tree.
 const OVERLAP_SCAN_MISSES: usize = 16;
 
-/// Return every overlapping `(target, data, overlap)` triple. For each target,
-/// pairs are emitted in order of data end (the order of a forward scan over
-/// the end-sorted data), which fixes the floating-point order of later sums.
-fn find_overlaps(
-    tgt_starts: &[f64],
-    tgt_ends: &[f64],
-    data_starts: &[f64],
-    data_ends: &[f64],
-) -> OverlapResult {
-    let mut data_order: Vec<usize> = (0..data_ends.len()).collect();
-    data_order.sort_unstable_by(|&left, &right| {
-        data_ends[left]
-            .partial_cmp(&data_ends[right])
-            .unwrap_or(Ordering::Equal)
-    });
-    let sorted_starts: Vec<f64> = data_order.iter().map(|&row| data_starts[row]).collect();
-    let tree = StartMinTree::new(sorted_starts.iter().copied());
-    let capacity = tgt_starts.len().saturating_mul(5).max(1000);
-    let mut target_indices = Vec::with_capacity(capacity);
-    let mut data_indices = Vec::with_capacity(capacity);
-    let mut overlap_lengths = Vec::with_capacity(capacity);
+/// Data intervals of one group, sorted by end, for repeated overlap queries.
+struct OverlapIndex<'a> {
+    data_ends: &'a [f64],
+    order: Vec<usize>,
+    sorted_starts: Vec<f64>,
+    tree: StartMinTree,
+}
 
-    for (target_index, (&target_start, &target_end)) in
-        tgt_starts.iter().zip(tgt_ends.iter()).enumerate()
-    {
+impl<'a> OverlapIndex<'a> {
+    fn new(data_starts: &'a [f64], data_ends: &'a [f64]) -> Self {
+        let mut order: Vec<usize> = (0..data_ends.len()).collect();
+        order.sort_unstable_by(|&left, &right| {
+            data_ends[left]
+                .partial_cmp(&data_ends[right])
+                .unwrap_or(Ordering::Equal)
+        });
+        let sorted_starts: Vec<f64> = order.iter().map(|&row| data_starts[row]).collect();
+        let tree = StartMinTree::new(sorted_starts.iter().copied());
+        OverlapIndex {
+            data_ends,
+            order,
+            sorted_starts,
+            tree,
+        }
+    }
+
+    /// Call `emit(data_index, overlap)` for every data interval overlapping
+    /// the target, in order of data end. This order fixes the floating-point
+    /// order of later sums, so it must not change.
+    fn for_each_overlap(
+        &self,
+        target_start: f64,
+        target_end: f64,
+        mut emit: impl FnMut(usize, f64),
+    ) {
         if target_end <= target_start {
-            continue;
+            return;
         }
         let mut position = 0;
-        let mut high = data_order.len();
+        let mut high = self.order.len();
         while position < high {
             let middle = (position + high) / 2;
-            if data_ends[data_order[middle]] <= target_start {
+            if self.data_ends[self.order[middle]] <= target_start {
                 position = middle + 1;
             } else {
                 high = middle;
@@ -1101,31 +1090,52 @@ fn find_overlaps(
         // Data is sorted by end, so every later row ends after target_start;
         // a row overlaps when it also starts before target_end. Scan forward,
         // and after a run of misses jump to the next row starting early enough.
-        while position < data_order.len() {
+        while position < self.order.len() {
             if misses >= OVERLAP_SCAN_MISSES {
-                position = tree.next_below(position, target_end);
+                position = self.tree.next_below(position, target_end);
                 misses = 0;
-                if position >= data_order.len() {
+                if position >= self.order.len() {
                     break;
                 }
             }
-            let data_start = sorted_starts[position];
+            let data_start = self.sorted_starts[position];
             if data_start >= target_end {
                 misses += 1;
                 position += 1;
                 continue;
             }
-            let data_index = data_order[position];
-            let overlap_length =
-                target_end.min(data_ends[data_index]) - target_start.max(data_start);
-            if overlap_length > 0.0 {
-                target_indices.push(target_index as i64);
-                data_indices.push(data_index as i64);
-                overlap_lengths.push(overlap_length);
+            let data_index = self.order[position];
+            let overlap = target_end.min(self.data_ends[data_index]) - target_start.max(data_start);
+            if overlap > 0.0 {
+                emit(data_index, overlap);
             }
             misses = 0;
             position += 1;
         }
+    }
+}
+
+/// Return every overlapping `(target, data, overlap)` triple, targets in
+/// order and each target's pairs in order of data end.
+fn find_overlaps(
+    tgt_starts: &[f64],
+    tgt_ends: &[f64],
+    data_starts: &[f64],
+    data_ends: &[f64],
+) -> OverlapResult {
+    let index = OverlapIndex::new(data_starts, data_ends);
+    let capacity = tgt_starts.len().saturating_mul(5).max(1000);
+    let mut target_indices = Vec::with_capacity(capacity);
+    let mut data_indices = Vec::with_capacity(capacity);
+    let mut overlap_lengths = Vec::with_capacity(capacity);
+    for (target_index, (&target_start, &target_end)) in
+        tgt_starts.iter().zip(tgt_ends.iter()).enumerate()
+    {
+        index.for_each_overlap(target_start, target_end, |data_index, overlap| {
+            target_indices.push(target_index as i64);
+            data_indices.push(data_index as i64);
+            overlap_lengths.push(overlap);
+        });
     }
     (target_indices, data_indices, overlap_lengths)
 }
@@ -1334,31 +1344,74 @@ fn aggregate_keep_longest_categorical<'py>(
     Ok(PyArray1::from_vec(py, results).unbind())
 }
 
+/// Distinct values held in a plain list before a hash index is built.
+const OVERLAP_TOTALS_LINEAR_LIMIT: usize = 16;
+
+/// Total overlap per distinct value, in first-seen order, for KeepLongest.
+struct OverlapTotals<V> {
+    /// `(key, value, total overlap, first position)`
+    entries: Vec<(u64, V, f64, usize)>,
+    index: HashMap<u64, usize>,
+}
+
+impl<V: Copy> OverlapTotals<V> {
+    fn new() -> Self {
+        OverlapTotals {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, key: u64, value: V, overlap: f64, order: usize) {
+        let found = if self.index.is_empty() {
+            self.entries.iter().position(|entry| entry.0 == key)
+        } else {
+            self.index.get(&key).copied()
+        };
+        match found {
+            Some(position) => self.entries[position].2 += overlap,
+            None => {
+                self.entries.push((key, value, overlap, order));
+                if !self.index.is_empty() {
+                    self.index.insert(key, self.entries.len() - 1);
+                } else if self.entries.len() > OVERLAP_TOTALS_LINEAR_LIMIT {
+                    self.index = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .map(|(position, entry)| (entry.0, position))
+                        .collect();
+                }
+            }
+        }
+    }
+
+    /// The value with the largest total; near-equal totals go to the first seen.
+    fn best(&self) -> Option<V> {
+        let mut best = None;
+        let mut best_total = -1.0;
+        let mut best_order = usize::MAX;
+        for &(_, value, total, order) in &self.entries {
+            let tied = (total - best_total).abs() <= 1e-8 + 1e-5 * f64::abs(best_total);
+            if total > best_total || (tied && order < best_order) {
+                best = Some(value);
+                best_total = total;
+                best_order = order;
+            }
+        }
+        best
+    }
+}
+
 /// Return the code with the largest total overlap; ties go to the first seen.
 fn keep_longest_code(pairs: impl Iterator<Item = (i64, f64)>) -> i64 {
-    let mut totals: Vec<(i64, f64, usize)> = Vec::new();
+    let mut totals = OverlapTotals::new();
     for (order, (code, overlap)) in pairs.enumerate() {
-        if code < 0 {
-            continue;
-        }
-        if let Some((_, total, _)) = totals.iter_mut().find(|(value, _, _)| *value == code) {
-            *total += overlap;
-        } else {
-            totals.push((code, overlap, order));
+        if code >= 0 {
+            totals.add(code as u64, code, overlap, order);
         }
     }
-    let mut best_code = -1_i64;
-    let mut best_total = -1.0;
-    let mut best_order = usize::MAX;
-    for (code, total, order) in totals {
-        let tied = (total - best_total).abs() <= 1e-8 + 1e-5 * best_total.abs();
-        if total > best_total || (tied && order < best_order) {
-            best_code = code;
-            best_total = total;
-            best_order = order;
-        }
-    }
-    best_code
+    totals.best().unwrap_or(-1)
 }
 
 const GROUP_TARGET_BLOCK: usize = 1_024;
@@ -1430,8 +1483,9 @@ impl GroupedMerge<'_> {
     }
 
     fn run(&self) -> (Vec<f64>, Vec<i64>) {
-        let groups = self.target_offsets.len().saturating_sub(1);
-        self.run_with(groups > 1 && self.target_starts.len() >= PARALLEL_MIN_ITEMS)
+        // Small groups run in parallel with each other; a group with more
+        // than one block of targets also splits its blocks across threads.
+        self.run_with(self.target_starts.len() >= PARALLEL_MIN_ITEMS)
     }
 
     /// Returns row-major `(n_targets, n_numeric)` and `(n_targets, n_categorical)` results.
@@ -1478,49 +1532,46 @@ impl GroupedMerge<'_> {
         }
         let target_starts = &self.target_starts[target_first..target_last];
         let target_ends = &self.target_ends[target_first..target_last];
-        let (target_indices, data_indices, overlap_lengths) = find_overlaps(
-            target_starts,
-            target_ends,
+        let index = OverlapIndex::new(
             &self.data_starts[data_first..data_last],
             &self.data_ends[data_first..data_last],
         );
-        if target_indices.is_empty() {
-            return;
-        }
 
-        // find_overlaps emits pairs in target order, so a prefix sum gives each target's range.
+        // Each block finds and aggregates its targets' overlaps directly, so
+        // the group's (target, data, overlap) pairs are never all held at once.
         let n_targets = target_last - target_first;
-        let mut pair_offsets = vec![0usize; n_targets + 1];
-        for &target in &target_indices {
-            pair_offsets[target as usize + 1] += 1;
-        }
-        for target in 0..n_targets {
-            pair_offsets[target + 1] += pair_offsets[target];
-        }
-
         let n_numeric = self.agg_types.len();
         let n_data = self.data_starts.len();
         let fill_block = |block_first: usize,
                           block_last: usize,
                           numeric_rows: &mut [f64],
                           categorical_rows: &mut [i64]| {
-            let mut values = Vec::new();
+            let mut rows: Vec<usize> = Vec::new();
+            let mut overlaps: Vec<f64> = Vec::new();
+            let mut data_lengths: Vec<f64> = Vec::new();
+            let mut original: Vec<i64> = Vec::new();
+            let mut values: Vec<f64> = Vec::new();
             for target in block_first..block_last {
-                let (start, end) = (pair_offsets[target], pair_offsets[target + 1]);
-                if start == end {
+                rows.clear();
+                overlaps.clear();
+                index.for_each_overlap(
+                    target_starts[target],
+                    target_ends[target],
+                    |data_index, overlap| {
+                        rows.push(data_first + data_index);
+                        overlaps.push(overlap);
+                    },
+                );
+                if rows.is_empty() {
                     continue;
                 }
-                let rows: Vec<usize> = data_indices[start..end]
-                    .iter()
-                    .map(|&data_index| data_first + data_index as usize)
-                    .collect();
-                let overlaps = &overlap_lengths[start..end];
-                let data_lengths: Vec<f64> = rows
-                    .iter()
-                    .map(|&row| self.data_ends[row] - self.data_starts[row])
-                    .collect();
-                let original: Vec<i64> =
-                    rows.iter().map(|&row| self.original_indices[row]).collect();
+                data_lengths.clear();
+                data_lengths.extend(
+                    rows.iter()
+                        .map(|&row| self.data_ends[row] - self.data_starts[row]),
+                );
+                original.clear();
+                original.extend(rows.iter().map(|&row| self.original_indices[row]));
                 let target_length = target_ends[target] - target_starts[target];
                 let local = target - block_first;
                 for action in 0..n_numeric {
@@ -1529,7 +1580,7 @@ impl GroupedMerge<'_> {
                     values.extend(rows.iter().map(|&row| column[row]));
                     numeric_rows[local * n_numeric + action] = aggregate_target(
                         &values,
-                        overlaps,
+                        &overlaps,
                         &data_lengths,
                         &original,
                         target_length,
@@ -1541,7 +1592,7 @@ impl GroupedMerge<'_> {
                     let column = &self.category_codes[action * n_data..(action + 1) * n_data];
                     categorical_rows[local * self.n_categorical + action] = keep_longest_code(
                         rows.iter()
-                            .zip(overlaps)
+                            .zip(&overlaps)
                             .map(|(&row, &overlap)| (column[row], overlap)),
                     );
                 }
@@ -2363,6 +2414,62 @@ mod tests {
         assert_eq!(offsets, vec![0, 2, 2, 5]);
         assert_eq!(fixed_segment_count(0.0, 250.0, 100.0), 3);
         assert_eq!(fixed_segment_count(5.0, 5.0, 100.0), 0);
+    }
+
+    #[test]
+    fn keep_longest_with_many_values_matches_a_linear_scan() {
+        let pairs: Vec<(i64, f64)> = (0..400)
+            .map(|position| ((position * 37 % 101) as i64, ((position % 7) + 1) as f64))
+            .collect();
+        let mut expected = -1;
+        let mut best_total = -1.0;
+        let mut best_order = usize::MAX;
+        let mut seen: Vec<(i64, f64, usize)> = Vec::new();
+        for (order, &(code, overlap)) in pairs.iter().enumerate() {
+            match seen.iter_mut().find(|entry| entry.0 == code) {
+                Some(entry) => entry.1 += overlap,
+                None => seen.push((code, overlap, order)),
+            }
+        }
+        for (code, total, order) in seen {
+            let tied = (total - best_total).abs() <= 1e-8 + 1e-5 * f64::abs(best_total);
+            if total > best_total || (tied && order < best_order) {
+                expected = code;
+                best_total = total;
+                best_order = order;
+            }
+        }
+        assert_eq!(keep_longest_code(pairs.into_iter()), expected);
+    }
+
+    #[test]
+    fn single_large_group_parallel_matches_serial() {
+        let mut case = small_case();
+        let data_count = 20_000;
+        case.target_starts = (0..8_000).map(|target| target as f64 * 2.5).collect();
+        case.target_ends = case.target_starts.iter().map(|start| start + 7.5).collect();
+        case.target_offsets = vec![0, 8_000];
+        case.data_starts = (0..data_count).map(|row| row as f64).collect();
+        case.data_ends = case
+            .data_starts
+            .iter()
+            .map(|start| start + 1.0 + (start % 5.0))
+            .collect();
+        case.data_offsets = vec![0, data_count];
+        case.original_indices = (0..data_count as i64).collect();
+        case.agg_types = vec![AGG_LENGTH_WEIGHTED_PERCENTILE, AGG_KEEP_LONGEST];
+        case.percentiles = vec![0.3, 0.0];
+        let values: Vec<f64> = (0..data_count).map(|row| (row % 13) as f64).collect();
+        case.numeric_values = [values.clone(), values].concat();
+        case.category_codes = (0..data_count as i64).map(|row| row % 40).collect();
+        let merge = case.merge();
+        merge.validate().unwrap();
+        let serial = merge.run_with(false);
+        let parallel = merge.run_with(true);
+        assert_eq!(serial.1, parallel.1);
+        for (left, right) in serial.0.iter().zip(&parallel.0) {
+            assert!(left.to_bits() == right.to_bits(), "{left} != {right}");
+        }
     }
 
     #[test]
