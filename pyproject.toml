@@ -60,5 +60,7 @@ testpaths = [
 
 [dependency-groups]
 dev = [
+    "polars>=1.43.2",
+    "pyarrow>=25.0.1",
     "pytest>=9.1.1",
 ]
