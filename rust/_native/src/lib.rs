@@ -2408,6 +2408,52 @@ fn optimal_bisections_pq_full<'py>(
     Ok(PyArray1::from_vec(py, result).unbind())
 }
 
+/// Row positions ordered by `(key, measure)`, keeping the input order for
+/// ties, the same as a stable sort by measure then a stable sort by key.
+/// Measures must not be NaN.
+#[pyfunction]
+fn order_by_key_and_measure<'py>(
+    py: Python<'py>,
+    key: PyReadonlyArray1<'py, i64>,
+    measure: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Py<PyArray1<i64>>> {
+    let key = key.as_slice()?;
+    let measure = measure.as_slice()?;
+    if key.len() != measure.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "key and measure must have matching lengths",
+        ));
+    }
+    if measure.iter().any(|value| value.is_nan()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "measure must not contain NaN",
+        ));
+    }
+    let order = py.detach(|| {
+        let mut order: Vec<i64> = (0..key.len() as i64).collect();
+        // Including the position makes every element distinct, so an
+        // unstable (parallel) sort gives the stable order.
+        let compare = |&left: &i64, &right: &i64| {
+            let (left_row, right_row) = (left as usize, right as usize);
+            key[left_row]
+                .cmp(&key[right_row])
+                .then_with(|| {
+                    measure[left_row]
+                        .partial_cmp(&measure[right_row])
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| left.cmp(&right))
+        };
+        if order.len() >= PARALLEL_MIN_ELEMENTS {
+            order.par_sort_unstable_by(compare);
+        } else {
+            order.sort_unstable_by(compare);
+        }
+        order
+    });
+    Ok(PyArray1::from_vec(py, order).unbind())
+}
+
 fn segment_ids_impl(
     category_boundaries: &[u8],
     measure_from: &[f64],
@@ -2507,6 +2553,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
     m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;
     m.add_function(wrap_pyfunction!(segment_ids_by_discontinuity, m)?)?;
+    m.add_function(wrap_pyfunction!(order_by_key_and_measure, m)?)?;
     m.add_function(wrap_pyfunction!(segment_ids_by_true_discontinuity, m)?)?;
     m.add_function(wrap_pyfunction!(fixed_segment_boundaries_batch, m)?)?;
     m.add_function(wrap_pyfunction!(fixed_segment_rows, m)?)?;

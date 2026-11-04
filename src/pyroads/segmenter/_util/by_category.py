@@ -63,8 +63,13 @@ class _SortedRows:
             (previous_key == next_key) & (measure_values[:-1] > measure_values[1:])
         )
         if out_of_order.any():
-            order = np.argsort(measure_values, kind="stable")
-            self.order = order[np.argsort(category_key[order], kind="stable")]
+            if _rust_native is not None:
+                self.order = np.asarray(_rust_native.order_by_key_and_measure(
+                    np.ascontiguousarray(category_key), np.ascontiguousarray(measure_values)
+                ))
+            else:
+                order = np.argsort(measure_values, kind="stable")
+                self.order = order[np.argsort(category_key[order], kind="stable")]
             codes = [code[self.order] for code in codes]
         return codes
 
