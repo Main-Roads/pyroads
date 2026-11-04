@@ -3,20 +3,12 @@ import pandas
 import numpy as np
 
 from .check_segmentation import check_linear_index, check_linear_index_is_ordered_and_disjoint
-from ._kernels import overlay_events
+from ._kernels import overlay_events_batch
 
 def _check_columns_present(name, df, column_names, df_name):
     if not all(item in df.columns for item in column_names):
         raise ValueError(f"{name} {[column_name for column_name in column_names if column_name not in df.columns]} not in `{df_name}`. Did you mean to use `{df_name}.reset_index(drop=False)`?")
 
-
-class CN:
-    original_index     = "original_index"
-    original_df_num    = "original_df_num"
-    additional_index   = "additional_index"
-    event_measure_true = "event_measure_true"
-    event_measure_slk  = "event_measure_slk"
-    event_type         = "event_type"
 
 def split_rows_by_segmentation(
         original_segmentation:Any,
@@ -93,75 +85,62 @@ def split_rows_by_segmentation(
     check_linear_index_is_ordered_and_disjoint(additional_segmentation, measure_true, categories)
     
 
-    # TODO: there are problems with these next lines;
-    #       the original indexes are dropped by the .loc[]
-    #       and are replaced by a rangeindex.
-    #       this is super safe, but kinda annoying and unexpected.
+    segmentations = (original_segmentation, additional_segmentation)
+    row_counts = [len(segmentation.index) for segmentation in segmentations]
+    # Rows of both segmentations, original first; positions are the integer
+    # indexes returned in the result.
+    keys = pandas.concat([segmentation[categories] for segmentation in segmentations], ignore_index=True)
+    df_num = np.repeat(np.array([0, 1], dtype=np.int64), row_counts)
+    position = np.concatenate([np.arange(count, dtype=np.int64) for count in row_counts])
+    group_code = keys.groupby(categories, sort=True).ngroup().fillna(-1).to_numpy(dtype=np.int64)
 
-    oseg = (
-        original_segmentation
-        #.reset_index(drop=False) # will be lost due to loc[] anyway
-        .loc[:,[*categories, *measure_slk, *measure_true]]
-        .assign(**{
-            CN.original_index: lambda df: pandas.RangeIndex(len(df.index)),
-            CN.original_df_num:0
-        })
-        .copy()
+    def measure_values(column: str) -> np.ndarray:
+        return np.concatenate([segmentation[column].to_numpy(dtype=np.float64) for segmentation in segmentations])
+
+    # Two events per row: a "from" event (type 0) and a "to" event (type 1).
+    # Within a group, events are ordered by measure, then row position; from
+    # events come before to events, and at the same position the original
+    # segmentation's from event comes first and its to event last.
+    rows = np.flatnonzero(group_code >= 0)
+    event_row = np.concatenate([rows, rows])
+    event_type = np.repeat(np.array([0, 1], dtype=np.int64), len(rows))
+    event_measure_true = np.concatenate([measure_values(measure_true[0])[rows], measure_values(measure_true[1])[rows]])
+    event_measure_slk = np.concatenate([measure_values(measure_slk[0])[rows], measure_values(measure_slk[1])[rows]])
+    event_df_key = np.where(event_type == 0, df_num[event_row], 1 - df_num[event_row])
+    order = np.lexsort((event_df_key, event_type, position[event_row], event_measure_true, group_code[event_row]))
+    event_row = event_row[order]
+    event_groups = group_code[event_row]
+    group_count = int(event_groups.max(initial=-1)) + 1
+    group_offsets = np.zeros(group_count + 1, dtype=np.int64)
+    np.cumsum(np.bincount(event_groups, minlength=group_count), out=group_offsets[1:])
+
+    true_from, true_to, slk_from, slk_to, original_index, additional_index, row_offsets = overlay_events_batch(
+        event_measure_true[order],
+        event_measure_slk[order],
+        event_type[order],
+        df_num[event_row],
+        position[event_row],
+        group_offsets,
     )
-    
-
-    aseg = (
-        additional_segmentation
-        #.reset_index(drop=False) # will be lost due to loc[] anyway
-        .loc[:,[*categories, *measure_slk, *measure_true]]
-        .assign(**{
-            CN.original_index: lambda df: pandas.RangeIndex(len(df.index)),
-            CN.original_df_num:1
-        })
-        .copy()
-    )
-
-
-    from_events = pandas.concat([oseg, aseg])
-    from_events[CN.event_measure_true] = from_events[measure_true[0]]
-    from_events[CN.event_measure_slk] = from_events[measure_slk[0]]
-    from_events = from_events.sort_values([CN.event_measure_true, CN.original_df_num], ascending=[True, True], kind="stable")
-    from_events[CN.event_type] = "from"
-
-    to_events = pandas.concat([oseg, aseg])
-    to_events[CN.event_measure_true] = to_events[measure_true[1]]
-    to_events[CN.event_measure_slk] = to_events[measure_slk[1]]
-    to_events = to_events.sort_values([CN.event_measure_true, CN.original_df_num], ascending=[True, False], kind="stable")
-    to_events[CN.event_type] = "to"
-
-    events = pandas.concat([from_events, to_events]).sort_values([*categories, CN.event_measure_true, CN.original_index], kind="stable")#.sort_values([*categories,"event_measure"], kind="stable")
-
-    result_columns = {column_name: [] for column_name in [*categories, *measure_slk, *measure_true]}
-    result_columns[name_original_index] = []
-    result_columns[name_additional_index] = []
-    for group_index, group in events.groupby(categories):
-        event_type = (group[CN.event_type].to_numpy() == "to").astype(np.int64)
-        sweep = overlay_events(
-            group[CN.event_measure_true].to_numpy(dtype=np.float64),
-            group[CN.event_measure_slk].to_numpy(dtype=np.float64),
-            event_type,
-            group[CN.original_df_num].to_numpy(dtype=np.int64),
-            group[CN.original_index].to_numpy(dtype=np.int64),
+    row_counts_per_group = np.diff(np.asarray(row_offsets))
+    if row_counts_per_group.sum() == 0:
+        result: Any = pandas.DataFrame(
+            {column: [] for column in [*categories, *measure_slk, *measure_true, name_original_index, name_additional_index]}
         )
-        group_index_columns: Any = [group_index] if isinstance(group_index, str) else group_index
-        result_length = len(sweep[0])
-        for category, value in zip(categories, group_index_columns):
-            result_columns[category].extend([value] * result_length)
-        result_columns[measure_slk[0]].extend(sweep[2])
-        result_columns[measure_slk[1]].extend(sweep[3])
-        result_columns[measure_true[0]].extend(sweep[0])
-        result_columns[measure_true[1]].extend(sweep[1])
-        result_columns[name_original_index].extend(np.where(sweep[4] >= 0, sweep[4], np.nan))
-        result_columns[name_additional_index].extend(np.where(sweep[5] >= 0, sweep[5], np.nan))
-    # TODO: sometimes `name_original_index` and `name_additional_index` are floating point and sometimes int depending if all rows have a value.
-    
-    result: Any = pandas.DataFrame(result_columns)
+    else:
+        group_row = event_row[group_offsets[:-1]]
+        result_columns: dict[str, Any] = {}
+        for category in categories:
+            values = np.repeat(keys[category].to_numpy()[group_row], row_counts_per_group)
+            result_columns[category] = pandas.Series(values).infer_objects() if values.dtype == object else values
+        result_columns[measure_slk[0]] = np.asarray(slk_from)
+        result_columns[measure_slk[1]] = np.asarray(slk_to)
+        result_columns[measure_true[0]] = np.asarray(true_from)
+        result_columns[measure_true[1]] = np.asarray(true_to)
+        result_columns[name_original_index] = np.where(np.asarray(original_index) >= 0, original_index, np.nan)
+        result_columns[name_additional_index] = np.where(np.asarray(additional_index) >= 0, additional_index, np.nan)
+        result = pandas.DataFrame(result_columns)
+    # TODO: `name_original_index` and `name_additional_index` would be integers if every row had a value.
     result[name_original_index] = result[name_original_index].astype("f8")
     result[name_additional_index] = result[name_additional_index].astype("f8")
     return result
-

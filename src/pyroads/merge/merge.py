@@ -16,6 +16,7 @@ from .exceptions import PercentileConfigurationError
 # Try to import Numba-accelerated implementation
 try:
     from ._numba_merge import on_slk_intervals_numba, is_numba_available
+    from ._numba_merge import native_merge_available as _native_merge_available
 
     _NUMBA_AVAILABLE = True
 except ImportError:
@@ -23,6 +24,9 @@ except ImportError:
 
     def is_numba_available() -> bool:
         """Check if Numba is available for acceleration."""
+        return False
+
+    def _native_merge_available() -> bool:
         return False
 
     def on_slk_intervals_numba(
@@ -604,13 +608,7 @@ def _run_fast_merge(
     if not isinstance(target, pd.DataFrame) or not isinstance(data, pd.DataFrame):
         _validate_inputs(target, data, join_left, column_actions, from_to)
 
-    numeric_index = is_numeric_dtype(data.index)
-    deprecated_categorical = any(
-        action.aggregation.type == AggregationType.KeepLongestSegment
-        and not is_numeric_dtype(data[action.column_name])
-        for action in column_actions
-    )
-    if is_numba_available() and numeric_index and not deprecated_categorical:
+    if _native_merge_available() or is_numba_available():
         return on_slk_intervals_numba(
             target=target,
             data=data,
@@ -645,8 +643,9 @@ def on_slk_intervals(
     it uses the fastest available optimized implementation. The ``legacy``
     flag is retained for backwards compatibility; set ``legacy=True`` to
     continue using the legacy implementation.
-    When Numba is installed, that path uses the sparse Numba backend;
-    otherwise it falls back to the vectorized dense-overlap implementation.
+    That path uses the sparse native (Rust) or Numba backend for any data
+    index; the dense-overlap implementation is used only when neither is
+    installed.
 
     Args:
         target: DataFrame containing the segments onto which data will be merged.

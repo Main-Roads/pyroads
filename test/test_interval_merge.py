@@ -50,3 +50,28 @@ def test_interval_merge():
     )
 
     pd.testing.assert_frame_equal(result, expected)
+
+def _true_and_slk_frames():
+    # Left SLK lengths (150 m, 50 m) differ from its true lengths (100 m).
+    left = pd.DataFrame({"road": ["H1", "H1"], "s": [0.0, 0.15], "e": [0.15, 0.2], "ts": [0.0, 0.1], "te": [0.1, 0.2], "L": ["x", "y"]})
+    right = pd.DataFrame({"road": ["H1", "H1"], "s": [0.0, 0.1], "e": [0.1, 0.2], "ts": [0.0, 0.1], "te": [0.1, 0.2], "v": [1.0, 2.0]})
+    return left, right
+
+
+def test_interval_merge_uses_slk_and_true_lengths_for_the_common_step(capsys):
+    from pyroads.reshape import interval_merge
+
+    left, right = _true_and_slk_frames()
+    result = interval_merge(left, right, id_vars=["road"], start="s", end="e", start_true="ts", end_true="te", summarise={"v": "max"})
+    # The step used to come from the true lengths only (100 m), so stretch
+    # fell back to 50 m on one side and rows failed to join.
+    assert "too large" not in capsys.readouterr().out
+    assert result.loc[result["L"] == "x", "v_max"].tolist() == [1.0, 1.0, 2.0]
+
+
+def test_interval_merge_column_order_is_stable():
+    from pyroads.reshape import interval_merge
+
+    left, right = _true_and_slk_frames()
+    result = interval_merge(left, right, id_vars=["road"], start="s", end="e", start_true="ts", end_true="te", summarise={"v": "max"})
+    assert list(result.columns) == ["road", "L", "START_SLK", "START_TRUE", "END_SLK", "END_TRUE", "v_max"]

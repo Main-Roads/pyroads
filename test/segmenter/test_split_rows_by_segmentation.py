@@ -1,4 +1,4 @@
-
+import pytest
 
 
 def test_split_rows_by_segmentation_without_poes():
@@ -247,3 +247,28 @@ def test_split_rows_by_segmentation_preserves_indexes():
     #     expected_result,
     #     check_like=False, # ignore column order and label order
     # )
+
+@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
+def test_split_rows_by_segmentation_fallback_matches_native(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import pytest
+    from pyroads.segmenter import split_rows_by_segmentation
+    from pyroads.segmenter._util import _kernels
+
+    if _kernels._rust_native is None:
+        pytest.skip("needs the Rust kernel")
+    roads = 20
+    original = pd.DataFrame({"road": np.repeat(np.arange(roads), 10), "slk_from": np.tile(np.arange(10) * 0.1, roads)})
+    additional = pd.DataFrame({"road": np.repeat(np.arange(roads), 14), "slk_from": np.tile(np.arange(14) * 0.07 + 0.03, roads)})
+    for frame, length in ((original, 0.1), (additional, 0.07)):
+        frame["slk_from"] = frame["slk_from"].round(3)
+        frame["slk_to"] = (frame["slk_from"] + length).round(3)
+        frame["true_from"] = frame["slk_from"]
+        frame["true_to"] = frame["slk_to"]
+    additional.loc[additional["road"] == 3, "road"] = 99
+    arguments = (original, additional, ["road"], ("slk_from", "slk_to"), ("true_from", "true_to"), "oi", "ai")
+    native = split_rows_by_segmentation(*arguments)
+    monkeypatch.setattr(_kernels, "_rust_native", None)
+    pd.testing.assert_frame_equal(split_rows_by_segmentation(*arguments), native, check_exact=True)
+    assert set(native.loc[native["road"] == 99, "oi"].isna()) == {True}

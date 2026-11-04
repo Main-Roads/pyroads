@@ -14,6 +14,70 @@ except ImportError:
 CATEGORY_COLUMN_NAME = "seg.ctg"
 
 
+class _SortedRows:
+    """Rows of ``data`` in the order of ``data.sort_values(by=[*categories, measure])``.
+
+    Provides the sorted index, measure columns as float arrays, and a mask of
+    rows where any category differs from the previous row (missing values
+    never match, as with ``DataFrame.ne``).
+    """
+
+    def __init__(self, data: Any, categories: List[str], measure: str):
+        self.order: Any = None
+        sorted_codes = self._sorted_codes(data, categories, measure)
+        if sorted_codes is None:
+            # Unusual inputs (no categories, unorderable values, missing
+            # measures) keep using pandas.
+            data = data.sort_values(by=[*categories, measure])
+            self.index = data.index
+            self._data = data
+            category_values = data[categories]
+            self.boundaries = category_values.ne(category_values.shift()).any(axis=1).to_numpy(copy=True)
+            return
+        self._data = data
+        self.index = data.index if self.order is None else data.index[self.order]
+        boundaries = np.zeros(len(data), dtype=bool)
+        for codes in sorted_codes:
+            boundaries[1:] |= (codes[1:] != codes[:-1]) | (codes[1:] < 0) | (codes[:-1] < 0)
+        self.boundaries = boundaries
+
+    def _sorted_codes(self, data: Any, categories: List[str], measure: str) -> Any:
+        if not categories:
+            return None
+        try:
+            measure_values = data[measure].to_numpy(dtype=np.float64)
+            codes = [pandas.factorize(data[category], sort=True)[0] for category in categories]
+        except (TypeError, ValueError):
+            return None
+        if np.isnan(measure_values).any():
+            return None
+        # One integer key ordered like the category columns; missing values sort last.
+        category_key = np.zeros(len(data), dtype=np.int64)
+        for code in codes:
+            cardinality = int(code.max(initial=-1)) + 2
+            if int(category_key.max(initial=0)) + 1 > np.iinfo(np.int64).max // cardinality:
+                category_key = np.unique(category_key, return_inverse=True)[1].astype(np.int64)
+            category_key = category_key * cardinality + np.where(code < 0, cardinality - 1, code)
+        previous_key, next_key = category_key[:-1], category_key[1:]
+        out_of_order = (previous_key > next_key) | (
+            (previous_key == next_key) & (measure_values[:-1] > measure_values[1:])
+        )
+        if out_of_order.any():
+            if _rust_native is not None:
+                self.order = np.asarray(_rust_native.order_by_key_and_measure(
+                    np.ascontiguousarray(category_key), np.ascontiguousarray(measure_values)
+                ))
+            else:
+                order = np.argsort(measure_values, kind="stable")
+                self.order = order[np.argsort(category_key[order], kind="stable")]
+            codes = [code[self.order] for code in codes]
+        return codes
+
+    def column(self, name: str) -> np.ndarray:
+        values = self._data[name].to_numpy(dtype=np.float64)
+        return values if self.order is None else values[self.order]
+
+
 
 def segment_by_categories_and_slk_discontinuities(
         data:Any,
@@ -60,27 +124,25 @@ def segment_by_categories_and_slk_discontinuities(
     """
     
     measure_from, measure_to = measure_slk
-    data = data.sort_values(by=[*categories, measure_from])
-    category_values = data[categories]
-    boundaries = category_values.ne(category_values.shift()).any(axis=1).to_numpy(copy=True)
+    rows = _SortedRows(data, categories, measure_from)
+    boundaries = rows.boundaries
     if len(boundaries) == 0:
-        return pandas.Series(dtype="u8", index=data.index)
+        return pandas.Series(dtype="u8", index=rows.index)
     boundaries[0] = True
+    slk_from = rows.column(measure_from)
+    slk_to = rows.column(measure_to)
     if _rust_native is not None:
         segment_ids = _rust_native.segment_ids_by_discontinuity(
             np.ascontiguousarray(boundaries, dtype=np.uint8),
-            np.ascontiguousarray(data[measure_from].to_numpy(dtype=np.float64)),
-            np.ascontiguousarray(data[measure_to].to_numpy(dtype=np.float64)),
+            np.ascontiguousarray(slk_from),
+            np.ascontiguousarray(slk_to),
         )
     else:
         announce_fallback()
-        discontinuities = (
-            np.around(data[measure_to].to_numpy()[:-1], 3)
-            != np.around(data[measure_from].to_numpy()[1:], 3)
-        )
+        discontinuities = np.around(slk_to[:-1], 3) != np.around(slk_from[1:], 3)
         boundaries[1:] |= discontinuities
         segment_ids = np.cumsum(boundaries, dtype=np.int64) - 1
-    return pandas.Series(segment_ids.astype("u8"), index=data.index)
+    return pandas.Series(segment_ids.astype("u8"), index=rows.index)
 
 def segment_by_categories_and_slk_true_discontinuities(
         data:Any,
@@ -132,39 +194,34 @@ def segment_by_categories_and_slk_true_discontinuities(
     measure_slk_from, measure_slk_to = measure_slk
     measure_true_from, measure_true_to = measure_true
 
-    # Sorting once makes category boundaries and adjacent interval comparisons
-    # available as contiguous NumPy arrays, avoiding a Python loop per group.
-    data = data.sort_values(by=[*categories, measure_true_from])
-    category_values = data[categories]
-    category_boundaries = category_values.ne(category_values.shift()).any(axis=1).to_numpy(copy=True)
+    rows = _SortedRows(data, categories, measure_true_from)
+    category_boundaries = rows.boundaries
     if len(category_boundaries) == 0:
-        return pandas.Series(dtype="u8", index=data.index)
+        return pandas.Series(dtype="u8", index=rows.index)
     category_boundaries[0] = True
+    slk_from = rows.column(measure_slk_from)
+    slk_to = rows.column(measure_slk_to)
+    true_from = rows.column(measure_true_from)
+    true_to = rows.column(measure_true_to)
 
     if _rust_native is not None:
         segment_ids = _rust_native.segment_ids_by_true_discontinuity(
             np.ascontiguousarray(category_boundaries, dtype=np.uint8),
-            np.ascontiguousarray(data[measure_slk_from].to_numpy(dtype=np.float64)),
-            np.ascontiguousarray(data[measure_slk_to].to_numpy(dtype=np.float64)),
-            np.ascontiguousarray(data[measure_true_from].to_numpy(dtype=np.float64)),
-            np.ascontiguousarray(data[measure_true_to].to_numpy(dtype=np.float64)),
+            np.ascontiguousarray(slk_from),
+            np.ascontiguousarray(slk_to),
+            np.ascontiguousarray(true_from),
+            np.ascontiguousarray(true_to),
         )
     else:
         announce_fallback()
-        slk_discontinuities = (
-            np.around(data[measure_slk_to].to_numpy()[:-1], 3)
-            != np.around(data[measure_slk_from].to_numpy()[1:], 3)
-        )
-        true_discontinuities = (
-            np.around(data[measure_true_to].to_numpy()[:-1], 3)
-            != np.around(data[measure_true_from].to_numpy()[1:], 3)
-        )
+        slk_discontinuities = np.around(slk_to[:-1], 3) != np.around(slk_from[1:], 3)
+        true_discontinuities = np.around(true_to[:-1], 3) != np.around(true_from[1:], 3)
 
         boundaries = category_boundaries.copy()
         boundaries[1:] |= slk_discontinuities | true_discontinuities
         segment_ids = np.cumsum(boundaries, dtype=np.int64) - 1
 
-    return pandas.Series(segment_ids.astype("u8"), index=data.index)
+    return pandas.Series(segment_ids.astype("u8"), index=rows.index)
 
 
 

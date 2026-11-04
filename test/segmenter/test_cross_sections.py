@@ -1,3 +1,4 @@
+import pytest
 
 
 def test_cross_sections():
@@ -112,6 +113,64 @@ def test_cross_sections_preserves_index():
         check_exact=False,
         atol=0.0001, # absolute tolerance of 1 cm
     )
+
+def _lanes(rows_per_lane):
+    import numpy as np
+    import pandas as pd
+    frames = []
+    for lane, offset in (("L1", 0.0), ("L2", 0.03), ("L3", 0.07)):
+        start = np.round(np.arange(rows_per_lane) * 0.1 + offset, 3)
+        end = np.round(start + 0.1, 3)
+        frames.append(pd.DataFrame({
+            "road_no": "H001",
+            "xsp": lane,
+            "slk_from": start,
+            "slk_to": end,
+            "true_from": start,
+            "true_to": end,
+        }))
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_cross_sections_large_single_group():
+    # Output buffers used to be sized events x sources, which raised
+    # MemoryError (about 215 GiB) for a group of this size.
+    from pyroads.segmenter import cross_sections
+    data = _lanes(40_000)
+    result = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
+    assert result["original_index"].nunique() == len(data)
+    assert result["cross_section_number"].is_monotonic_increasing
+    total_overlap = result.groupby("original_index")["overlap"].sum()
+    assert abs(total_overlap - 0.1).max() < 1e-9
+
+
+def test_cross_sections_skips_missing_group_keys():
+    import pandas as pd
+    from pyroads.segmenter import cross_sections
+    data = _lanes(3)
+    data.loc[data["xsp"] == "L2", "road_no"] = None
+    result = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
+    expected = cross_sections(
+        data[data["road_no"].notna()], ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to")
+    )
+    assert set(result["xsp"]) == {"L1", "L3"}
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
+def test_cross_sections_numba_fallback_matches_native(monkeypatch):
+    import pandas as pd
+    import pytest
+    from pyroads.segmenter import cross_sections
+    import pyroads.segmenter._util.cross_sections.cross_sections as module
+    if module._rust_native is None or module._cross_sections_numba is None:
+        pytest.skip("needs both the Rust and Numba kernels")
+    data = pd.concat([_lanes(50), _lanes(30).assign(road_no="H002")], ignore_index=True)
+    native = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
+    monkeypatch.setattr(module, "_rust_native", None)
+    fallback = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
+    pd.testing.assert_frame_equal(native, fallback, check_exact=True)
+
 
 if __name__ == "__main__":
     test_cross_sections()

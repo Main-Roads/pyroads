@@ -16,7 +16,7 @@ Requires: numba>=0.57
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -29,13 +29,13 @@ try:
 except ImportError:
     _rust_native = None
 
-try:
-    from numba import njit, prange
+from pyroads._lazy_numba import NUMBA_AVAILABLE, LazyNumba
 
-    NUMBA_AVAILABLE = True
-except ImportError:
-    NUMBA_AVAILABLE = False
-
+# Numba is imported the first time one of these kernels is called.
+prange = range
+if NUMBA_AVAILABLE:
+    njit = LazyNumba(__name__).njit
+else:
     # Stub decorator for when numba is not installed
     def njit(*args, **kwargs):
         def decorator(func):
@@ -44,8 +44,6 @@ except ImportError:
         if len(args) == 1 and callable(args[0]):
             return args[0]
         return decorator
-
-    prange = range
 
 
 # =============================================================================
@@ -85,6 +83,17 @@ def _find_overlapping_intervals_sorted_numba(
     sorted_data_ends = data_ends[data_order]
     sorted_data_starts = data_starts[data_order]
 
+    # suffix_min_start[i] is the smallest start in sorted positions i..n; once
+    # it reaches the target end, no later data row can overlap. NaN starts
+    # count as -inf so they are never skipped.
+    suffix_min_start = np.empty(n_data + 1, dtype=np.float64)
+    suffix_min_start[n_data] = np.inf
+    for d_sorted in range(n_data - 1, -1, -1):
+        d_start = sorted_data_starts[d_sorted]
+        if np.isnan(d_start):
+            d_start = -np.inf
+        suffix_min_start[d_sorted] = min(suffix_min_start[d_sorted + 1], d_start)
+
     # Pre-allocate result arrays with reasonable initial capacity
     # Estimate average overlaps per target segment
     initial_capacity = max(n_tgt * 5, 1000)
@@ -112,8 +121,10 @@ def _find_overlapping_intervals_sorted_numba(
                 hi = mid
 
         # Scan forward through potentially overlapping data segments
-        # Since sorted by END, once we find data_end > t_start, we scan all remaining
+        # Since sorted by END, every later data_end > t_start
         for d_sorted in range(lo, n_data):
+            if suffix_min_start[d_sorted] >= t_end:
+                break
             d_start = sorted_data_starts[d_sorted]
             d_end = sorted_data_ends[d_sorted]
 
@@ -757,6 +768,51 @@ def _get_agg_type_code(aggregation) -> Tuple[int, float]:
     return agg_type, percentile
 
 
+def _native_original_indices(index: pd.Index) -> Tuple[np.ndarray, Optional[pd.Index]]:
+    """Return non-negative int64 row ids for the native merge, plus the labels they stand for.
+
+    ``First`` picks the overlapping row with the smallest id, and
+    ``IndexOfMax``/``IndexOfMin`` return an id, so ids must preserve the
+    meaning of the index:
+
+    * a non-negative integer index is passed through unchanged;
+    * any other numeric index is replaced by the rank of each label, so
+      ``First`` still picks the smallest label (floats are not truncated and
+      negative labels are not mistaken for "no match");
+    * a non-numeric index is replaced by row positions, so ``First`` picks the
+      first overlapping row.
+
+    When ids are not the labels themselves, ``labels[id]`` gives the label.
+    """
+    if len(index) == 0:
+        return np.empty(0, dtype=np.int64), None
+    if pd.api.types.is_numeric_dtype(index.dtype) and not pd.api.types.is_bool_dtype(index.dtype):
+        values = index.to_numpy()
+        if (
+            pd.api.types.is_integer_dtype(index.dtype)
+            and values.min() >= 0
+            and values.max() <= np.iinfo(np.int64).max
+        ):
+            return values.astype(np.int64, copy=False), None
+        order = np.argsort(values, kind="stable")
+        ranks = np.empty(len(index), dtype=np.int64)
+        ranks[order] = np.arange(len(index), dtype=np.int64)
+        return ranks, index[order]
+    return np.arange(len(index), dtype=np.int64), index
+
+
+def _labels_at_positions(labels: pd.Index, positions: np.ndarray) -> Any:
+    """Map float ids from :func:`_native_original_indices` (NaN for no match) to index labels."""
+    found = ~np.isnan(positions)
+    if pd.api.types.is_numeric_dtype(labels.dtype) and not pd.api.types.is_bool_dtype(labels.dtype):
+        result = np.full(len(positions), np.nan, dtype=np.float64)
+        result[found] = labels.to_numpy(dtype=np.float64)[positions[found].astype(np.int64)]
+        return result
+    result = np.full(len(positions), np.nan, dtype=object)
+    result[found] = labels.to_numpy(dtype=object)[positions[found].astype(np.int64)]
+    return pd.Series(result).infer_objects().array
+
+
 def _is_numeric_column(series: Any) -> bool:
     """Check if series contains numeric data."""
     return pd.api.types.is_numeric_dtype(series)
@@ -806,9 +862,9 @@ def on_slk_intervals_numba(
         ...     from_to=("slk_from", "slk_to"),
         ... )
     """
-    if not NUMBA_AVAILABLE:
+    if not (NUMBA_AVAILABLE or native_merge_available()):
         raise ImportError(
-            "Numba is required for on_slk_intervals_numba. "
+            "Numba or the pyroads Rust extension is required for on_slk_intervals_numba. "
             "Install with: pip install numba>=0.57"
         )
 
@@ -830,12 +886,15 @@ def on_slk_intervals_numba(
 
     categorical_actions = []
     numeric_actions = []
+    segment_actions = []
     for action in column_actions:
-        if action.aggregation.type.value == AGG_KEEP_LONGEST:
-            if not _is_numeric_column(data[action.column_name]):
-                categorical_actions.append(action)
-                continue
-        numeric_actions.append(action)
+        is_numeric = _is_numeric_column(data[action.column_name])
+        if action.aggregation.type.value == AGG_KEEP_LONGEST and not is_numeric:
+            categorical_actions.append(action)
+        elif action.aggregation.type.value == AGG_KEEP_LONGEST_SEGMENT and not is_numeric:
+            segment_actions.append(action)
+        else:
+            numeric_actions.append(action)
 
     from . import _grouped
 
@@ -849,9 +908,23 @@ def on_slk_intervals_numba(
 
     factorized = {
         column_name: _grouped.factorize(data[column_name])
-        for column_name in dict.fromkeys(action.column_name for action in categorical_actions)
+        for column_name in dict.fromkeys(
+            action.column_name for action in [*categorical_actions, *segment_actions]
+        )
     }
-    agg_codes = [_get_agg_type_code(action.aggregation) for action in numeric_actions]
+    # The deprecated KeepLongestSegment on a non-numeric column runs the
+    # numeric kernel on category codes, with NaN for missing values.
+    numeric_values = [
+        data[action.column_name].to_numpy(dtype=np.float64) for action in numeric_actions
+    ]
+    for action in segment_actions:
+        codes = factorized[action.column_name][0].astype(np.float64)
+        codes[codes < 0] = np.nan
+        numeric_values.append(codes)
+    agg_codes = [
+        _get_agg_type_code(action.aggregation) for action in [*numeric_actions, *segment_actions]
+    ]
+    original_indices, index_labels = _native_original_indices(data.index)
     numeric_results, categorical_results = _grouped.merge_groups(
         target_ids,
         target[slk_from].to_numpy(dtype=np.float64),
@@ -859,18 +932,21 @@ def on_slk_intervals_numba(
         data_ids,
         data[slk_from].to_numpy(dtype=np.float64),
         data[slk_to].to_numpy(dtype=np.float64),
-        data.index.to_numpy(dtype=np.int64),
-        numeric_values=[
-            data[action.column_name].to_numpy(dtype=np.float64) for action in numeric_actions
-        ],
+        original_indices,
+        numeric_values=numeric_values,
         agg_types=[agg_type for agg_type, _ in agg_codes],
         percentiles=[percentile for _, percentile in agg_codes],
         category_codes=[factorized[action.column_name][0] for action in categorical_actions],
     )
 
-    output_data: Dict[str, np.ndarray] = {}
+    output_data: Dict[str, Any] = {}
     for action, values in zip(numeric_actions, numeric_results):
+        if index_labels is not None and action.aggregation.type.value in (AGG_INDEX_OF_MAX, AGG_INDEX_OF_MIN):
+            values = _labels_at_positions(index_labels, values)
         output_data[action.rename] = values
+    for action, values in zip(segment_actions, numeric_results[len(numeric_actions):]):
+        codes = np.where(np.isnan(values), -1, values).astype(np.int64)
+        output_data[action.rename] = _grouped.decode(codes, factorized[action.column_name][1])
     for action, codes in zip(categorical_actions, categorical_results):
         output_data[action.rename] = _grouped.decode(codes, factorized[action.column_name][1])
 
@@ -899,6 +975,11 @@ def on_slk_intervals_numba(
         pass  # Performance logging is optional
 
     return result
+
+
+def native_merge_available() -> bool:
+    """Check if the Rust grouped merge kernel is available."""
+    return getattr(_rust_native, "merge_groups", None) is not None
 
 
 def is_numba_available() -> bool:

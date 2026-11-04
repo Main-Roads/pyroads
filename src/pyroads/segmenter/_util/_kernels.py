@@ -12,10 +12,10 @@ try:
 except ImportError:
     _rust_native = None
 
-try:
-    from numba import njit
-except ImportError:  # pragma: no cover - exercised when performance extras are absent
-    njit: Any = None
+from pyroads._lazy_numba import NUMBA_AVAILABLE, LazyNumba
+
+# Numba is imported the first time one of these kernels is called.
+njit: Any = LazyNumba(__name__).njit if NUMBA_AVAILABLE else None
 
 
 if njit is not None:
@@ -88,16 +88,41 @@ def longest_overlap_positions(
     return positions
 
 
-def longest_overlap_positions_batch(groups: list[tuple[npt.NDArray[np.float64], ...]]) -> list[npt.NDArray[np.int64]]:
-    """Select longest overlaps for independent groups in one native call."""
+def longest_overlap_positions_grouped(
+    output_from: npt.NDArray[np.float64],
+    output_to: npt.NDArray[np.float64],
+    output_offsets: npt.NDArray[np.int64],
+    source_from: npt.NDArray[np.float64],
+    source_to: npt.NDArray[np.float64],
+    source_starts: npt.NDArray[np.int64],
+    source_ends: npt.NDArray[np.int64],
+) -> npt.NDArray[np.int64]:
+    """Select longest overlaps for many groups in one call.
+
+    Group ``g`` matches outputs ``output_offsets[g]:output_offsets[g + 1]``
+    against sources ``source_starts[g]:source_ends[g]``. Returns absolute
+    source positions, or -1 where nothing overlaps.
+    """
     if _rust_native is not None:
-        native_groups = [
-            tuple(np.ascontiguousarray(array, dtype=np.float64) for array in group)
-            for group in groups
-        ]
-        return _rust_native.longest_overlap_positions_parallel(native_groups)
+        return np.asarray(_rust_native.longest_overlap_positions_grouped(
+            np.ascontiguousarray(output_from, dtype=np.float64),
+            np.ascontiguousarray(output_to, dtype=np.float64),
+            np.ascontiguousarray(output_offsets, dtype=np.int64),
+            np.ascontiguousarray(source_from, dtype=np.float64),
+            np.ascontiguousarray(source_to, dtype=np.float64),
+            np.ascontiguousarray(source_starts, dtype=np.int64),
+            np.ascontiguousarray(source_ends, dtype=np.int64),
+        ))
     announce_fallback()
-    return [longest_overlap_positions(*group) for group in groups]
+    positions = np.full(len(output_from), -1, dtype=np.int64)
+    for group, (start, end) in enumerate(zip(output_offsets[:-1], output_offsets[1:])):
+        source_start, source_end = int(source_starts[group]), int(source_ends[group])
+        found = longest_overlap_positions(
+            output_from[start:end], output_to[start:end],
+            source_from[source_start:source_end], source_to[source_start:source_end],
+        )
+        positions[start:end] = np.where(found >= 0, found + source_start, -1)
+    return positions
 
 
 if njit is not None:
@@ -359,3 +384,39 @@ def overlay_events(
         last_true = current_true
         last_slk = current_slk
     return tuple(np.asarray(values) for values in output)
+
+
+def overlay_events_batch(
+    event_measure_true: npt.NDArray[np.float64],
+    event_measure_slk: npt.NDArray[np.float64],
+    event_type: npt.NDArray[np.int64],
+    event_df_num: npt.NDArray[np.int64],
+    event_original_index: npt.NDArray[np.int64],
+    group_offsets: npt.NDArray[np.int64],
+) -> Any:
+    """Run :func:`overlay_events` for every group of events.
+
+    Group ``g`` is ``group_offsets[g]:group_offsets[g + 1]``. Returns the six
+    result arrays for all groups concatenated, plus row offsets per group.
+    """
+    arrays = (
+        np.ascontiguousarray(event_measure_true, dtype=np.float64),
+        np.ascontiguousarray(event_measure_slk, dtype=np.float64),
+        np.ascontiguousarray(event_type, dtype=np.int64),
+        np.ascontiguousarray(event_df_num, dtype=np.int64),
+        np.ascontiguousarray(event_original_index, dtype=np.int64),
+    )
+    if _rust_native is not None:
+        return _rust_native.overlay_events_batch(*arrays, np.ascontiguousarray(group_offsets, dtype=np.int64))
+    parts = [
+        overlay_events(*(array[start:end] for array in arrays))
+        for start, end in zip(group_offsets[:-1], group_offsets[1:])
+    ]
+    row_offsets = np.zeros(len(parts) + 1, dtype=np.int64)
+    np.cumsum([len(part[0]) for part in parts], out=row_offsets[1:])
+    dtypes = (np.float64, np.float64, np.float64, np.float64, np.int64, np.int64)
+    columns = tuple(
+        np.concatenate([np.asarray(part[column], dtype=dtype) for part in parts]) if parts else np.empty(0, dtype=dtype)
+        for column, dtype in enumerate(dtypes)
+    )
+    return (*columns, row_offsets)

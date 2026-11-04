@@ -173,3 +173,16 @@ def test_pandas_group_ids_mark_missing_keys():
     target_ids, data_ids = _grouped.pandas_group_ids(target, data, ["road", "cwy"])
     assert target_ids.tolist() == [0, -1, -1]
     assert data_ids.tolist() == [1, 0]
+
+
+def test_native_merge_groups_rejects_mismatched_lengths_for_unsorted_ids():
+    native = _numba_merge._rust_native
+    if native is None:
+        pytest.skip("needs the Rust kernel")
+    f = np.array
+    for ids in (f([1, 0]), f([0, 0])):
+        with pytest.raises(ValueError, match="matching lengths"):
+            native.merge_groups(
+                ids, f([0.0, 0.0]), f([1.0, 1.0]), ids, f([0.0, 0.0]), f([1.0]), f([0, 1]),
+                [f([1.0, 2.0])], f([9]), f([0.0]), [], 2,
+            )

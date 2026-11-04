@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from .as_metres import as_metres
-from pyroads.segmenter._util.linspace_steps import fixed_segment_boundaries_batch
+from pyroads.segmenter._util.linspace_steps import fixed_segment_boundaries_flat
 
 try:
 	import pyroads._native as _rust_native
@@ -45,7 +45,7 @@ def stretch(
 		keep_ranges (bool): Retains the slk_from and slk_to columns, but the values are repeated. Useful for regrouping into original intervals later.
 	"""
 
-	new_data = data.copy().reset_index(drop=True)  # Copy of the dataset
+	new_data = data.reset_index(drop=True)
 	new_data = new_data.dropna(thresh=2)  # drop any row that does not contain at least two non-missing values.
 	
 	# rename columns for consistency of output
@@ -62,7 +62,7 @@ def stretch(
 	# Change SLK variables to 32 bit integers of metres to avoid the issue with calculations on floating numbers
 	new_data[SLKs] = new_data[SLKs].apply(as_metres)
 	
-	lengths = new_data[ends[0]] - new_data[starts[0]]
+	lengths = (new_data[ends[0]] - new_data[starts[0]]).to_numpy()
 	gcd = np.gcd.reduce(lengths)
 	
 	if segment_size == 'GCD':
@@ -100,15 +100,12 @@ def stretch(
 			new_data[name] = new_starts / 1000 if as_km else new_starts
 			new_data[end_slk] = new_ends
 	else:
-		segment_boundaries = fixed_segment_boundaries_batch(
+		_, boundary_offsets = fixed_segment_boundaries_flat(
 			primary_starts,
 			primary_ends,
 			segment_length,
 		)
-		segment_counts = np.asarray(
-			[len(boundaries) - 1 for boundaries in segment_boundaries],
-			dtype=np.int64,
-		)
+		segment_counts = np.diff(boundary_offsets) - 1
 		new_data = new_data.reindex(new_data.index.repeat(segment_counts))
 
 		# increment the start points by observation length
@@ -128,8 +125,6 @@ def stretch(
 		if as_km:
 			for SLK in SLKs:
 				new_data[SLK] = new_data[SLK] / 1000
-		else:
-			new_data.rename(columns={"SLK": "SLK_m", "true_SLK": "true_SLK_m"})
 	else:
 		new_data = new_data.drop([SLK for SLK in SLKs], axis=1)
 		new_data = new_data.reset_index(drop=True)

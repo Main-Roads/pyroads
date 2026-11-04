@@ -1,5 +1,30 @@
+import numpy as np
 import pandas as pd
-from typing import List, Tuple
+from typing import Any, List, Tuple
+
+
+def _grouped_measures(df, categories: List[str], measure: Tuple[str, str]):
+    """Return group codes and measure columns for rows with complete keys, stably sorted by group.
+
+    Groups are numbered in sorted key order, the order `df.groupby(categories)` iterates them.
+    """
+    by: Any = categories[0] if len(categories) == 1 else categories
+    codes = df.groupby(by, sort=True).ngroup().fillna(-1).to_numpy(dtype=np.int64)
+    rows = np.flatnonzero(codes >= 0)
+    rows = rows[np.argsort(codes[rows], kind="stable")]
+    return (
+        codes[rows],
+        rows,
+        df[measure[0]].to_numpy()[rows],
+        df[measure[1]].to_numpy()[rows],
+    )
+
+
+def _group_label(df, categories: List[str], row: int):
+    values = [df[category].iloc[row] for category in categories]
+    values = [value.item() if isinstance(value, np.generic) else value for value in values]
+    return values[0] if len(categories) == 1 else tuple(values)
+
 
 def check_monotonically_increasing_segments(df, categories:List[str], measure:Tuple[str,str]):
     """
@@ -8,11 +33,15 @@ def check_monotonically_increasing_segments(df, categories:List[str], measure:Tu
 
     - Note: does not perform a sort. Input data must be pre-sorted by measure[0]
     """
-    return all(
-        (values[measure[0]] >= values[measure[1]].shift(1, fill_value=0)).all()
-        for _index, values
-        in df.groupby(categories)
-    )
+    codes, _rows, measure_from, measure_to = _grouped_measures(df, categories, measure)
+    if len(codes) == 0:
+        return True
+    previous_to = np.empty(len(codes), dtype=np.result_type(measure_to.dtype, np.int64))
+    previous_to[1:] = measure_to[:-1]
+    group_start = np.ones(len(codes), dtype=bool)
+    group_start[1:] = codes[1:] != codes[:-1]
+    previous_to[group_start] = 0
+    return bool(np.all(measure_from >= previous_to))
 
 def check_no_reversed_segments(df, measure:Tuple[str,str]):
     """
@@ -85,25 +114,33 @@ def check_linear_index_is_ordered_and_disjoint(df, measure:Tuple[str,str], categ
     
     The function will group the dataframe by `categories` then check
     - both `measure` columns are monotonically increasing
-    - the 'measure from' column is always less than the 'measure to' column
+    - each row starts at or after the end of the previous row in the same group
+
+    Rows with a missing value in any of `categories` are not checked.
     """
 
-    # for group_index, group in df.groupby(categories):
-    # TODO: Triggers useless future warning: if len(categories) == 1 then group_index will yield a length 1 tuple instead of a string.
-    # To suppress the warning we can do something yuck:
-    for group_index, group in df.groupby(categories[0] if len(categories)==1 else categories):
-        measure_columns = group[[*measure]]
-        if not measure_columns.iloc[:,0].is_monotonic_increasing:
-            raise ValueError(
-                f"The column {measure[0]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
-            )
-            
-        if not measure_columns.iloc[:,1].is_monotonic_increasing:
-            raise ValueError(
-                f"The column {measure[1]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
-            )
-        
-        if not (measure_columns.iloc[:1,1].to_numpy() <= measure_columns.iloc[1:,0].to_numpy()).all():
-            raise ValueError(
-                f"The columns {measure} have rows which are not disjoint intervals for the group {categories}:{group_index}."
+    codes, rows, measure_from, measure_to = _grouped_measures(df, categories, measure)
+    same_group = codes[1:] == codes[:-1]
+    # Comparisons are written so that NaN counts as a failure.
+    failures = (
+        same_group & ~(measure_from[1:] >= measure_from[:-1]),
+        same_group & ~(measure_to[1:] >= measure_to[:-1]),
+        same_group & ~(measure_from[1:] >= measure_to[:-1]),
+    )
+    failing_groups = [codes[1:][failure] for failure in failures]
+    first_group = min((int(groups[0]) for groups in failing_groups if len(groups)), default=None)
+    if first_group is None:
+        return
+    check = next(index for index, groups in enumerate(failing_groups) if len(groups) and groups[0] == first_group)
+    group_index = _group_label(df, categories, int(rows[np.searchsorted(codes, first_group)]))
+    if check == 0:
+        raise ValueError(
+            f"The column {measure[0]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
         )
+    if check == 1:
+        raise ValueError(
+            f"The column {measure[1]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
+        )
+    raise ValueError(
+        f"The columns {measure} have rows which are not disjoint intervals for the group {categories}:{group_index}."
+    )

@@ -145,3 +145,32 @@ def test_check_linear_index_is_ordered_and_disjoint():
         check_linear_index(df[["slk_from", "slk_to"]])
         # confirm fails disjoint test
         check_linear_index_is_ordered_and_disjoint(df, measure=("slk_from", "slk_to"),categories=["group_categories"])
+
+def test_check_linear_index_is_ordered_and_disjoint_checks_adjacent_rows():
+    import pandas as pd
+    import pytest
+    from pyroads.segmenter._util.check_segmentation import check_linear_index_is_ordered_and_disjoint
+
+    # The third row overlaps the second; earlier versions only compared
+    # every row against the first row of the group.
+    df = pd.DataFrame({"road": ["H001"] * 3, "slk_from": [0, 10, 15], "slk_to": [10, 20, 30]})
+    with pytest.raises(ValueError, match=r"not disjoint intervals for the group \['road'\]:H001"):
+        check_linear_index_is_ordered_and_disjoint(df, measure=("slk_from", "slk_to"), categories=["road"])
+
+
+def test_check_linear_index_is_ordered_and_disjoint_reports_first_failing_group():
+    import pandas as pd
+    import pytest
+    from pyroads.segmenter._util.check_segmentation import check_linear_index_is_ordered_and_disjoint
+
+    df = pd.DataFrame({
+        "road": ["H002", "H001", "H002", "H001", None, None],
+        "cwy": ["L", "L", "L", "L", "L", "L"],
+        "slk_from": [5, 0, 1, 2, 9, 0],
+        "slk_to": [6, 2, 2, 4, 10, 1],
+    })
+    with pytest.raises(ValueError, match=r"slk_from is not monotonic increasing for the group \['road', 'cwy'\]:\('H002', 'L'\)"):
+        check_linear_index_is_ordered_and_disjoint(df, measure=("slk_from", "slk_to"), categories=["road", "cwy"])
+    # Rows with missing keys are not checked.
+    valid = df[df["road"] != "H002"]
+    check_linear_index_is_ordered_and_disjoint(valid, measure=("slk_from", "slk_to"), categories=["road", "cwy"])

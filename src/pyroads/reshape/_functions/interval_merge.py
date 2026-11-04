@@ -107,17 +107,13 @@ def interval_merge(
 	left_metres = left_copy.loc[:, starts_left + ends_left].apply(as_metres)
 	right_metres = right_copy.loc[:, starts_right + ends_right].apply(as_metres)
 
-	## Find the GCD
-	### Create a list of all the lengths	
-	lengths: tuple[Any, ...] = ()
-	# left
-	for start, end in zip(starts_left, ends_left):
-		lengths = tuple(left_metres[end] - left_metres[start])
-	# right
-	for start, end in zip(starts_right, ends_right):
-		lengths = lengths + tuple(right_metres[end] - right_metres[start])
-	# Find the minimum
-	gcd = np.gcd.reduce(lengths)
+	## Find the GCD of every SLK and true length on both sides
+	lengths = [
+		(metres[end] - metres[start]).to_numpy()
+		for metres, starts, ends in ((left_metres, starts_left, ends_left), (right_metres, starts_right, ends_right))
+		for start, end in zip(starts, ends)
+	]
+	gcd = np.gcd.reduce(np.concatenate(lengths))
 	
 	# rename SLKs congruently
 	#Dictionary with which to rename the SLK columns
@@ -151,7 +147,7 @@ def interval_merge(
 
 	if use_ranges:
 		# change the name of the original SLKs before creating segments to avoid confusion
-		slks = list(set([i for i in list(slk_dict.values()) if i in joined.columns]))
+		slks = list(dict.fromkeys(i for i in slk_dict.values() if i in joined.columns))
 		joined.columns = ['org_' + col if col in slks else col for col in joined.columns]
 		org_slks = ['org_' + i for i in slks]
 		id_vars = id_vars + org_slks
