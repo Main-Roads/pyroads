@@ -5,8 +5,6 @@ import them directly from :mod:`pyroads.merge` instead of navigating the
 internal module layout.
 """
 
-from importlib.metadata import PackageNotFoundError, version
-
 from .merge import (  # noqa: F401 - re-exported for convenience
     Action,
     Aggregation,
@@ -20,10 +18,8 @@ from .merge import (  # noqa: F401 - re-exported for convenience
 )
 from ._polars_merge import is_polars_available, on_slk_intervals_polars  # noqa: F401
 
-try:
-    __version__ = version("pyroads.merge")
-except PackageNotFoundError:  # pragma: no cover - during local editing
-    __version__ = "1.2.0"
+# The merge tools are versioned with the pyroads package.
+from pyroads import __version__ as __version__
 
 __all__ = [
     "Action",
