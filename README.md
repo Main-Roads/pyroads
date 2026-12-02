@@ -12,7 +12,7 @@ Precompiled wheels are published on the
 [GitHub Releases page](https://github.com/Main-Roads/pyroads/releases). Choose
 the wheel matching your Python version, operating system, and architecture.
 The current release workflow builds CPython 3.10, 3.11, 3.12, and 3.13 wheels
-for Windows x86-64 and Linux x86-64.
+for Windows x86-64, Linux x86-64, and Linux aarch64 (ARM64).
 
 These wheels include the Rust extension, so Windows and Databricks users do not
 need Rust or a C compiler installed locally.
@@ -20,9 +20,10 @@ need Rust or a C compiler installed locally.
 #### Install the latest compatible wheel
 
 The following notebook-friendly snippet selects the latest release and the
-wheel matching the running CPython version and supported platform:
+wheel matching the running CPython version, platform, and architecture:
 
 ```python
+import platform
 import sys
 import requests
 
@@ -31,7 +32,7 @@ pyver = f"cp{sys.version_info.major}{sys.version_info.minor}"
 if sys.platform == "win32":
 	platform_tag = "win_amd64"
 elif sys.platform.startswith("linux"):
-	platform_tag = "manylinux"
+	platform_tag = f"manylinux_2_17_{platform.machine()}"
 else:
 	raise RuntimeError(f"Unsupported platform: {sys.platform}")
 
@@ -72,7 +73,7 @@ build environment. Install a tagged release, or `main` for the latest
 unreleased changes:
 
 ```bash
-pip install git+https://github.com/Main-Roads/pyroads.git@v0.9.0
+pip install git+https://github.com/Main-Roads/pyroads.git@v0.9.1
 pip install git+https://github.com/Main-Roads/pyroads.git@main
 ```
 

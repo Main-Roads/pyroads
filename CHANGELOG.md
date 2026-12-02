@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.1 - 2026-12-03
+
+### Packaging
+
+- GitHub Releases now include Linux aarch64 (ARM64) wheels for CPython
+  3.10-3.13, built and validated on native Arm runners, alongside the
+  existing Windows x86-64 and Linux x86-64 wheels.
+- The README install snippet selects the Linux wheel matching the machine
+  architecture.
+
+### Internal
+
+- Fixed type errors reported by Pyright with the NumPy 2.4 stubs; no
+  behaviour change.
+- CI builds Linux check wheels for the supported CPython versions only.
+
 ## 0.9.0 - 2026-11-04
 
 ### Performance
