@@ -1,3 +1,5 @@
+import numpy as np
+import pandas as pd
 import pytest
 
 from pyroads.mappings.surface import surf_type
@@ -90,3 +92,25 @@ def test_adapters_match_python_list_conversion():
     assert result.equals(expected_polars, null_equal=True)
     series = _to_polars(pandas_frame["i32"], pl)
     assert series.dtype == pl.Int64 and series.to_list() == [1, 2, 3]
+
+
+def test_missing_text_and_categories_return_as_null():
+    from pyroads._dataframe import _to_polars
+
+    pandas_frame = pd.DataFrame({
+        "text": pd.Series(["a", None, "b"]),
+        "object": pd.Series(["a", np.nan, "b"], dtype=object),
+        "category": pd.Categorical(["x", None, "y"]),
+    })
+    result = _to_polars(pandas_frame, pl)
+    assert result["text"].to_list() == ["a", None, "b"]
+    assert result["object"].to_list() == ["a", None, "b"]
+    assert result["category"].to_list() == ["x", None, "y"]
+    assert _to_polars(pandas_frame["text"], pl).to_list() == ["a", None, "b"]
+
+
+def test_mixed_object_columns_still_raise():
+    from pyroads._dataframe import _to_polars
+
+    with pytest.raises(TypeError):
+        _to_polars(pd.DataFrame({"mixed": pd.Series([1, "x", None], dtype=object)}), pl)

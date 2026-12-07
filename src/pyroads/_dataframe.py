@@ -61,6 +61,21 @@ def _pandas_numpy_column(series: pd.Series) -> Any:
     return None
 
 
+def _column_to_polars(name: Any, series: pd.Series, pl: Any) -> Any:
+    """Convert one pandas column through Arrow, so missing values become null.
+
+    Columns Arrow cannot represent (such as mixed-type objects) keep the
+    Python list conversion and its errors.
+    """
+    try:
+        import pyarrow as pa
+
+        return pl.Series(name, pa.array(series, from_pandas=True))
+    except (ImportError, ValueError, TypeError):
+        values = [None if item is pd.NA else item for item in series.tolist()]
+        return pl.Series(name, values)
+
+
 def _to_pandas(value: Any) -> Any:
     if _is_polars_dataframe(value):
         pl = _polars_module()
@@ -79,17 +94,16 @@ def _to_polars(value: Any, pl: Any) -> Any:
         frame = value.reset_index() if isinstance(value.index, pd.MultiIndex) else value
         if not frame.columns.is_unique:
             return pl.DataFrame(frame.to_dict(orient="list"))
-        columns = {}
+        columns = []
         for name, column in frame.items():
             values = _pandas_numpy_column(column)
-            columns[name] = values if values is not None else column.to_frame(name="values").to_dict(orient="list")["values"]
+            columns.append(pl.Series(name, values) if values is not None else _column_to_polars(name, column, pl))
         return pl.DataFrame(columns)
     if isinstance(value, pd.Series):
         values = _pandas_numpy_column(value)
-        if values is None:
-            # Polars rejects pd.NA (from nullable dtypes such as Int64); use None.
-            values = [None if item is pd.NA else item for item in value.tolist()]
-        return pl.Series(values)
+        if values is not None:
+            return pl.Series(values)
+        return _column_to_polars("", value, pl)
     if isinstance(value, tuple):
         return tuple(_to_polars(item, pl) for item in value)
     if isinstance(value, list):

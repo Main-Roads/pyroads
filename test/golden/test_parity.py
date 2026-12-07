@@ -34,7 +34,6 @@ NAN_FOR_MISSING = {
 }
 # Polars results that are wrong today, not just differently encoded.
 KNOWN_WRONG = {
-    "split_rows_to_max_length": "text columns with missing values fail to convert back to Polars",
 }
 
 
