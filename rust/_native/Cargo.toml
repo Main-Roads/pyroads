@@ -8,6 +8,9 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "60.2", default-features = false }
+hashbrown = "0.16"
 numpy = "0.29.0"
 pyo3 = { version = "0.29.0", features = ["abi3-py310"] }
 rayon = "1.10.0"

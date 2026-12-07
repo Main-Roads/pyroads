@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pyroads.merge import _grouped
+from pyroads.merge import _native_merge
 
 
 def _reference_group_ids(target, data, join_left):
@@ -40,7 +40,7 @@ def test_group_ids_match_concat_ngroup(kind, keys):
             target = target.sort_values(keys, kind="stable", na_position="last").reset_index(drop=True)
             data = data.sort_values(keys, kind="stable", na_position="last").reset_index(drop=True)
         expected = _reference_group_ids(target, data, keys)
-        actual = _grouped.pandas_group_ids(target, data, keys)
+        actual = _native_merge.group_ids("pandas", target, data, keys)
         np.testing.assert_array_equal(actual[0], expected[0])
         np.testing.assert_array_equal(actual[1], expected[1])
 
@@ -50,14 +50,14 @@ def test_group_ids_with_long_runs_match_concat_ngroup():
     data = pd.DataFrame({"road": np.repeat(["A", "D", "B", "A"], [50, 20, 30, 10]), "cwy": "L"})
     data.loc[60:65, "cwy"] = None
     expected = _reference_group_ids(target, data, ["road", "cwy"])
-    actual = _grouped.pandas_group_ids(target, data, ["road", "cwy"])
+    actual = _native_merge.group_ids("pandas", target, data, ["road", "cwy"])
     np.testing.assert_array_equal(actual[0], expected[0])
     np.testing.assert_array_equal(actual[1], expected[1])
 
 
 @pytest.mark.parametrize("kind", ["sorted", "unsorted", "nullable", "float"])
 @pytest.mark.parametrize("keys", [["road"], ["road", "cwy"], ["road", "cwy", "lane"]])
-def test_polars_group_ids_match_dense_rank(kind, keys):
+def test_polars_group_ids_match_dense_rank_groups(kind, keys):
     pl = pytest.importorskip("polars")
     for seed in range(3):
         frames = []
@@ -71,5 +71,7 @@ def test_polars_group_ids_match_dense_rank(kind, keys):
         missing = combined.select(pl.any_horizontal([pl.col(key).is_null() for key in keys])).to_series().to_numpy()
         rank = combined.select(pl.struct(keys).rank("dense")).to_series().to_numpy().astype(np.int64) - 1
         expected = np.where(missing, -1, rank)
-        actual = np.concatenate(_grouped.polars_group_ids(target, data, keys))
-        np.testing.assert_array_equal(actual, expected)
+        actual = np.concatenate(_native_merge.group_ids("polars", target, data, keys))
+        # Ids are numbered differently, but must split the rows the same way.
+        np.testing.assert_array_equal(actual < 0, expected < 0)
+        np.testing.assert_array_equal(pd.factorize(actual)[0], pd.factorize(expected)[0])

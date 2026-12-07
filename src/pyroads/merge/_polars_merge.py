@@ -20,7 +20,8 @@ from .exceptions import (
     OutputCollisionError,
     ZeroLengthSegmentError,
 )
-from ._codes import AGG_KEEP_LONGEST, agg_type_code, missing_mask
+from . import _native_merge
+from ._codes import AGG_KEEP_LONGEST, missing_mask
 
 if TYPE_CHECKING:
     import polars as pl
@@ -193,8 +194,6 @@ def merge_polars(
     n_jobs: Optional[int] = None,
 ) -> pl.DataFrame:
     """Merge ``data`` onto ``target`` for Polars inputs; see :func:`pyroads.merge.on_slk_intervals`."""
-    from . import _grouped
-
     start_time = time.perf_counter()
     slk_from, slk_to = from_to
 
@@ -215,42 +214,19 @@ def merge_polars(
         else:
             numeric_actions.append(action)
 
-    target_ids, data_ids = _grouped.polars_group_ids(target_df, data_df, join_left)
-    total_groups = int(np.count_nonzero(np.bincount(target_ids[target_ids >= 0])))
+    numeric_results, categorical_results, total_groups = _native_merge.merge(
+        "polars", target_df, data_df, join_left, from_to, numeric_actions, categorical_actions, None, n_jobs
+    )
     if verbose:
         print(
             f"[pyroads.merge] Polars merge: {len(column_actions)} action(s), "
             f"{total_groups} group(s)."
         )
 
-    def as_float(column: str) -> np.ndarray:
-        return data_df[column].to_numpy().astype(np.float64, copy=False)
-
-    factorized = {
-        column_name: _grouped.polars_factorize(data_df[column_name])
-        for column_name in dict.fromkeys(action.column_name for action in categorical_actions)
-    }
-    agg_codes = [agg_type_code(action.aggregation) for action in numeric_actions]
-    numeric_results, categorical_results = _grouped.merge_groups(
-        target_ids,
-        target_df[slk_from].to_numpy().astype(np.float64, copy=False),
-        target_df[slk_to].to_numpy().astype(np.float64, copy=False),
-        data_ids,
-        as_float(slk_from),
-        as_float(slk_to),
-        np.arange(data_df.height, dtype=np.int64),
-        numeric_values=[as_float(action.column_name) for action in numeric_actions],
-        agg_types=[agg_type for agg_type, _ in agg_codes],
-        percentiles=[percentile for _, percentile in agg_codes],
-        category_codes=[factorized[action.column_name][0] for action in categorical_actions],
-        n_threads=n_jobs or 0,
-    )
-
     output_columns: Dict[str, pl.Series] = {}
     for action, values in zip(numeric_actions, numeric_results):
         output_columns[action.rename] = _float_column(action.rename, values)
-    for action, codes in zip(categorical_actions, categorical_results):
-        values = _grouped.decode(codes, factorized[action.column_name][1])
+    for action, values in zip(categorical_actions, categorical_results):
         output_columns[action.rename] = pl.Series(action.rename, values.tolist())
     result = target_df.with_columns(
         [output_columns[action.rename] for action in column_actions]
