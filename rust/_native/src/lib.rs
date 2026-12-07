@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -1838,23 +1839,45 @@ fn merge_groups<'py>(
         ))
     };
     let (numeric, categorical) = py
-        .detach(|| {
-            if n_threads == 0 {
-                run()
-            } else {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n_threads)
-                    .build()
-                    .map_err(|error| error.to_string())
-                    .and_then(|pool| pool.install(run))
-            }
-        })
+        .detach(|| with_threads(n_threads, run).and_then(|result| result))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     Ok((
         PyArray1::from_vec(py, numeric).unbind(),
         PyArray1::from_vec(py, categorical).unbind(),
     ))
+}
+
+/// The pool used for a non-default thread count. Only the most recently
+/// requested width is kept, so repeated calls reuse its workers without
+/// accumulating pools.
+static SIZED_POOL: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+
+fn sized_pool(n_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    let mut cached = SIZED_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((width, pool)) = cached.as_ref()
+        && *width == n_threads
+    {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()
+            .map_err(|error| error.to_string())?,
+    );
+    *cached = Some((n_threads, Arc::clone(&pool)));
+    Ok(pool)
+}
+
+/// Run `f` on `n_threads` workers; 0 (or the global pool's width) uses the global pool.
+fn with_threads<R: Send>(n_threads: usize, f: impl FnOnce() -> R + Send) -> Result<R, String> {
+    if n_threads == 0 || n_threads == rayon::current_num_threads() {
+        return Ok(f());
+    }
+    Ok(sized_pool(n_threads)?.install(f))
 }
 
 /// Turn row-major `(n_sorted_targets, width)` results into row-major
@@ -2674,6 +2697,17 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sized_pool_is_reused_for_the_same_width_only() {
+        let first = sized_pool(3).unwrap();
+        assert!(Arc::ptr_eq(&first, &sized_pool(3).unwrap()));
+        let other = sized_pool(2).unwrap();
+        assert_eq!(other.current_num_threads(), 2);
+        assert!(!Arc::ptr_eq(&first, &sized_pool(3).unwrap()));
+        assert_eq!(with_threads(2, rayon::current_num_threads).unwrap(), 2);
+        assert_eq!(with_threads(0, || 7).unwrap(), 7);
+    }
 
     struct Owned {
         target_starts: Vec<f64>,
