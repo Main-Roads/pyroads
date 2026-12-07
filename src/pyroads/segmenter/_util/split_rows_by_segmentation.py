@@ -2,6 +2,8 @@ from typing import Any, List, Tuple
 import pandas
 import numpy as np
 
+from pyroads import _edge
+from pyroads._backend import native
 from .check_segmentation import check_linear_index, check_linear_index_is_ordered_and_disjoint
 from ._kernels import overlay_events_batch
 
@@ -107,7 +109,14 @@ def split_rows_by_segmentation(
     event_measure_true = np.concatenate([measure_values(measure_true[0])[rows], measure_values(measure_true[1])[rows]])
     event_measure_slk = np.concatenate([measure_values(measure_slk[0])[rows], measure_values(measure_slk[1])[rows]])
     event_df_key = np.where(event_type == 0, df_num[event_row], 1 - df_num[event_row])
-    order = np.lexsort((event_df_key, event_type, position[event_row], event_measure_true, group_code[event_row]))
+    # Order like np.lexsort((df_key, type, position, measure, group)).
+    tie = (position[event_row] * 2 + event_type) * 2 + event_df_key
+    order = native.order_events(
+        np.ascontiguousarray(group_code[event_row], dtype=np.int64),
+        np.ascontiguousarray(event_measure_true, dtype=np.float64),
+        np.ascontiguousarray(tie, dtype=np.int64),
+        int(group_code.max(initial=-1)) + 1,
+    )
     event_row = event_row[order]
     event_groups = group_code[event_row]
     group_count = int(event_groups.max(initial=-1)) + 1
@@ -130,9 +139,9 @@ def split_rows_by_segmentation(
     else:
         group_row = event_row[group_offsets[:-1]]
         result_columns: dict[str, Any] = {}
+        rows = np.repeat(group_row, row_counts_per_group)
         for category in categories:
-            values = np.repeat(keys[category].to_numpy()[group_row], row_counts_per_group)
-            result_columns[category] = pandas.Series(values).infer_objects() if values.dtype == object else values
+            result_columns[category] = _edge.gather(keys[category], rows)
         result_columns[measure_slk[0]] = np.asarray(slk_from)
         result_columns[measure_slk[1]] = np.asarray(slk_to)
         result_columns[measure_true[0]] = np.asarray(true_from)

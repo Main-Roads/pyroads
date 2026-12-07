@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 mod arrow_io;
 mod encode;
+mod order;
 
 #[cfg(test)]
 type OverlapResult = (Vec<i64>, Vec<i64>, Vec<f64>);
@@ -32,7 +33,7 @@ const AGG_KEEP_LONGEST: i64 = 2;
 const MISSING: f64 = f64::from_bits(0x7FF8_0000_0000_07A2);
 
 // Below these sizes, waking the Rayon pool costs more than the work itself.
-const PARALLEL_MIN_ITEMS: usize = 4_096;
+pub(crate) const PARALLEL_MIN_ITEMS: usize = 4_096;
 const PARALLEL_MIN_ELEMENTS: usize = 65_536;
 
 fn collect_indexed<T, F>(count: usize, parallel: bool, f: F) -> Vec<T>
@@ -1573,6 +1574,26 @@ type MergeFramesResult = (
     usize,
 );
 
+/// The order of rows by group, then measure, then a tie-break key, then
+/// position, like ``np.lexsort((tie, measure, group))`` without rows whose
+/// group is negative.
+#[pyfunction]
+fn order_events<'py>(
+    py: Python<'py>,
+    group: PyReadonlyArray1<'py, i64>,
+    measure: PyReadonlyArray1<'py, f64>,
+    tie: PyReadonlyArray1<'py, i64>,
+    n_groups: usize,
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let group = group.as_slice()?;
+    let measure = measure.as_slice()?;
+    let tie = tie.as_slice()?;
+    let order = py
+        .detach(|| order::order_by_group_measure_tie(group, measure, tie, n_groups))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok(PyArray1::from_vec(py, order))
+}
+
 type IdPair = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
 
 /// Shared group ids for the rows of two tables of key columns (-1 where a key
@@ -2489,6 +2510,7 @@ fn segment_ids_by_true_discontinuity<'py>(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(order_events, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
     m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;

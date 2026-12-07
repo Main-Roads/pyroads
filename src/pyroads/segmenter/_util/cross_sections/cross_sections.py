@@ -7,6 +7,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from pyroads import _edge
 from pyroads._backend import native
 from ..check_segmentation import check_linear_index, check_linear_index_is_ordered_and_disjoint
 
@@ -93,7 +94,14 @@ def cross_sections(
     ])
     event_group = np.concatenate([group_codes, group_codes])
     event_path_key = np.concatenate([path_ascending, path_descending])
-    order = np.lexsort((event_path_key, 1 - event_type, event_measure_true, event_group))
+    # Order like np.lexsort((path, 1 - type, measure, group)).
+    tie = (1 - event_type) * (int(event_path_key.max(initial=0)) + 1) + event_path_key
+    order = native.order_events(
+        np.ascontiguousarray(event_group, dtype=np.int64),
+        np.ascontiguousarray(event_measure_true, dtype=np.float64),
+        np.ascontiguousarray(tie, dtype=np.int64),
+        int(group_codes.max(initial=-1)) + 1,
+    )
 
     event_row = event_row[order]
     event_type = event_type[order]
@@ -120,7 +128,7 @@ def cross_sections(
     output_rows = rows[source_row[source]]
     columns: dict[Hashable, Any] = {out_col_name_cross_section_number: section}
     for column in [*group_categories, *cross_section_categories]:
-        columns[column] = _inferred(segmentation[column].to_numpy()[output_rows])
+        columns[column] = _edge.gather(segmentation[column], output_rows)
     columns[measure_true[0]] = true_from
     columns[measure_true[1]] = true_to
     columns[measure_slk[0]] = slk_from

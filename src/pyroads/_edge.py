@@ -91,3 +91,21 @@ def polars_table(columns: Sequence[Any]) -> Any:
     import polars as pl
 
     return pl.DataFrame([column.alias(str(position)) for position, column in enumerate(columns)])
+
+
+def gather(series: Any, rows: np.ndarray) -> Any:
+    """``series`` at row positions ``rows``, as a column for a new frame.
+
+    Gives the column ``pd.Series(series.to_numpy()[rows]).infer_objects()``
+    used to give, without turning Arrow-backed strings into Python objects
+    and back.
+    """
+    dtype = series.dtype
+    if isinstance(dtype, np.dtype) and dtype.kind != "O":
+        return series.to_numpy()[rows]
+    is_object = isinstance(dtype, np.dtype) and dtype.kind == "O"
+    if is_object or (isinstance(dtype, pd.StringDtype) and dtype.na_value is np.nan):
+        taken = series.take(rows).reset_index(drop=True)
+        return taken.infer_objects() if is_object else taken
+    values = series.to_numpy()[rows]
+    return pd.Series(values).infer_objects() if values.dtype == object else values
