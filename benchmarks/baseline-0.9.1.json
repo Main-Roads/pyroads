@@ -1,0 +1,170 @@
+{
+  "environment": {
+    "python": "3.13.13",
+    "machine": "x86_64",
+    "cpus": 12,
+    "pandas": "3.0.5",
+    "pyroads": "0.9.1",
+    "polars": "1.43.2"
+  },
+  "results": [
+    {
+      "workload": "merge",
+      "kind": "pandas",
+      "rows_in": 1200000,
+      "rows_out": 200000,
+      "median_ms": 328.9867469575256,
+      "iqr_ms": 18.511841539293528,
+      "peak_mib": 69.046875
+    },
+    {
+      "workload": "merge",
+      "kind": "polars",
+      "rows_in": 1200000,
+      "rows_out": 200000,
+      "median_ms": 220.88682604953647,
+      "iqr_ms": 20.65454365219921,
+      "peak_mib": 166.625
+    },
+    {
+      "workload": "split",
+      "kind": "pandas",
+      "rows_in": 700000,
+      "rows_out": 775060,
+      "median_ms": 456.5258137881756,
+      "iqr_ms": 37.87130140699446,
+      "peak_mib": 214.79296875
+    },
+    {
+      "workload": "split",
+      "kind": "polars",
+      "rows_in": 700000,
+      "rows_out": 775060,
+      "median_ms": 1143.1619690265507,
+      "iqr_ms": 81.76603994797915,
+      "peak_mib": 234.03515625
+    },
+    {
+      "workload": "segment",
+      "kind": "pandas",
+      "rows_in": 500000,
+      "rows_out": 500000,
+      "median_ms": 81.54906099662185,
+      "iqr_ms": 6.361385923810303,
+      "peak_mib": 31.3515625
+    },
+    {
+      "workload": "segment",
+      "kind": "polars",
+      "rows_in": 500000,
+      "rows_out": 500000,
+      "median_ms": 307.8738551121205,
+      "iqr_ms": 25.33275808673352,
+      "peak_mib": 53.2109375
+    },
+    {
+      "workload": "xsec",
+      "kind": "pandas",
+      "rows_in": 800000,
+      "rows_out": 800000,
+      "median_ms": 723.6384218558669,
+      "iqr_ms": 44.446180923841894,
+      "peak_mib": 252.82421875
+    },
+    {
+      "workload": "xsec",
+      "kind": "polars",
+      "rows_in": 800000,
+      "rows_out": 800000,
+      "median_ms": 1703.6230668891221,
+      "iqr_ms": 90.69034189451486,
+      "peak_mib": 406.73046875
+    },
+    {
+      "workload": "maxlen",
+      "kind": "pandas",
+      "rows_in": 100000,
+      "rows_out": 420894,
+      "median_ms": 324.203958036378,
+      "iqr_ms": 67.62541097123176,
+      "peak_mib": 122.4765625
+    },
+    {
+      "workload": "maxlen",
+      "kind": "polars",
+      "error": "Hint: Try setting `strict=False` to allow passing data with mixed types."
+    },
+    {
+      "workload": "mcv",
+      "kind": "pandas",
+      "rows_in": 200000,
+      "rows_out": 200000,
+      "median_ms": 123.38007497601211,
+      "iqr_ms": 4.920174949802458,
+      "peak_mib": 4.78515625
+    },
+    {
+      "workload": "mcv",
+      "kind": "polars",
+      "rows_in": 200000,
+      "rows_out": 200000,
+      "median_ms": 120.16589101403952,
+      "iqr_ms": 9.448802564293146,
+      "peak_mib": 0.765625
+    },
+    {
+      "workload": "make_segments",
+      "kind": "pandas",
+      "rows_in": 200000,
+      "rows_out": 600000,
+      "median_ms": 124.47096989490092,
+      "iqr_ms": 20.86334442719817,
+      "peak_mib": 41.07421875
+    },
+    {
+      "workload": "make_segments",
+      "kind": "polars",
+      "rows_in": 200000,
+      "rows_out": 600000,
+      "median_ms": 571.5303209144622,
+      "iqr_ms": 133.0218795919791,
+      "peak_mib": 70.60546875
+    },
+    {
+      "workload": "stretch",
+      "kind": "pandas",
+      "rows_in": 200000,
+      "rows_out": 1000000,
+      "median_ms": 124.87536994740367,
+      "iqr_ms": 28.43630686402321,
+      "peak_mib": 99.05859375
+    },
+    {
+      "workload": "stretch",
+      "kind": "polars",
+      "rows_in": 200000,
+      "rows_out": 1000000,
+      "median_ms": 666.2959260866046,
+      "iqr_ms": 22.355045075528324,
+      "peak_mib": 153.53515625
+    },
+    {
+      "workload": "get_segments_gcd",
+      "kind": "pandas",
+      "rows_in": 500,
+      "rows_out": 1,
+      "median_ms": 297.9700919240713,
+      "iqr_ms": 48.96530287805945,
+      "peak_mib": 56.6953125
+    },
+    {
+      "workload": "get_segments_gcd",
+      "kind": "polars",
+      "rows_in": 500,
+      "rows_out": 1,
+      "median_ms": 281.675968086347,
+      "iqr_ms": 10.233441484160721,
+      "peak_mib": 56.75
+    }
+  ]
+}
