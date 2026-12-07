@@ -36,14 +36,16 @@
 - The merge hands its key, interval and value columns to one native call as
   Arrow tables, and builds group ids and `KeepLongest` codes there. 200k
   targets x 1M data rows, two text keys, four actions: pandas input
-  329 -> 149 ms, Polars input 221 -> 133 ms and its peak memory
-  167 -> 84 MiB.
+  314 -> 140 ms, Polars input 291 -> 120 ms. Peak memory with Polars input
+  is a steady 83 MiB (0.9.1 varied between 54 and 167 MiB from run to run);
+  with pandas input it is 81 MiB against 69 MiB.
 - `split_rows_by_segmentation` and `cross_sections` sort their events
-  natively and gather text columns without Python objects: 456 -> 318 ms and
-  724 -> 403 ms with pandas input on 700k and 800k rows.
+  natively and gather text columns without Python objects: 597 -> 325 ms and
+  931 -> 445 ms with pandas input on 700k and 800k rows.
 - Functions that run on pandas internally convert Polars text columns
   through Arrow. With Polars input, `split_rows_by_segmentation`,
-  `cross_sections`, `make_segments` and `stretch` are 3-5 times faster.
+  `cross_sections`, `make_segments` and `stretch` are 3-6 times faster, and
+  `segment_by_categories` about twice as fast.
 - An explicit `n_jobs` reuses its thread pool instead of building one per
   merge.
 - The extension is built with link-time optimisation (1.7 MB -> 1.1 MB).
