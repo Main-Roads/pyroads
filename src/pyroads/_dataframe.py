@@ -32,7 +32,7 @@ def _is_polars_dataframe(value: Any) -> bool:
 def _polars_column_to_pandas(series: Any, pl: Any) -> Any:
     """Column values giving the same pandas column as ``series.to_list()``.
 
-    Numeric and boolean columns skip the Python list; other types use it.
+    Numeric, boolean and text columns skip the Python list; other types use it.
     """
     dtype = series.dtype
     if (dtype.is_integer() and dtype != pl.UInt64) or dtype.is_float():
@@ -43,6 +43,12 @@ def _polars_column_to_pandas(series: Any, pl: Any) -> Any:
         return values.astype(np.float64, copy=False)
     if dtype == pl.Boolean and series.null_count() == 0:
         return series.to_numpy()
+    if dtype == pl.String or isinstance(dtype, (pl.Categorical, pl.Enum)):
+        text = series.cast(pl.String)
+        if getattr(pd.options.future, "infer_string", False):
+            # pandas 3 keeps text as Arrow, so the buffers carry over as they are.
+            return pd.array(text.to_arrow(), dtype="str")
+        return text.to_numpy()
     return series.to_list()
 
 
