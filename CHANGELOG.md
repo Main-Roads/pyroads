@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.10.0 - unreleased
+
+### Breaking
+
+- The Rust extension is required. pyroads no longer falls back to Numba or
+  Python code: if `pyroads._native` cannot be imported, `import pyroads`
+  fails with an installation hint. Numba is no longer a dependency.
+- pyarrow 14 or newer is a required dependency.
+- `on_slk_intervals` is the only merge entry point. Removed:
+  `on_slk_intervals_numba`, `on_slk_intervals_auto`,
+  `on_slk_intervals_fallback`, `on_slk_intervals_optimized`,
+  `on_slk_intervals_legacy`, `on_slk_intervals_polars`, `is_numba_available`
+  and `is_polars_available`. Pass Polars frames straight to
+  `on_slk_intervals`; `on_slk_intervals_polars(..., n_jobs=4)` becomes
+  `on_slk_intervals(..., n_jobs=4)`, which now works for pandas too.
+- `on_slk_intervals(legacy=True)` raises `ValueError`; `legacy=False` is still
+  accepted until 1.0.
+- `Aggregation.KeepLongestSegment()`, deprecated since 0.1.0, is removed; use
+  `Aggregation.KeepLongest()`.
+- For Polars input, missing results are `null` instead of NaN: merge results
+  with nothing to aggregate, `split_rows_by_segmentation` index columns where
+  one side has no row, and float columns carried over from the input. A NaN
+  produced by arithmetic (such as `inf - inf`) stays NaN, and pandas results
+  are unchanged. Replace `is_nan()` / `fill_nan(...)` on these results with
+  `is_null()` / `fill_null(...)`. `get_segments` and `interval_merge`
+  summaries still return NaN.
+- The performance logger reports both pandas and Polars merges as
+  `on_slk_intervals`.
+
+### Performance
+
+- The merge hands its key, interval and value columns to one native call as
+  Arrow tables, and builds group ids and `KeepLongest` codes there. 200k
+  targets x 1M data rows, two text keys, four actions: pandas input
+  329 -> 149 ms, Polars input 221 -> 133 ms and its peak memory
+  167 -> 84 MiB.
+- `split_rows_by_segmentation` and `cross_sections` sort their events
+  natively and gather text columns without Python objects: 456 -> 318 ms and
+  724 -> 403 ms with pandas input on 700k and 800k rows.
+- Functions that run on pandas internally convert Polars text columns
+  through Arrow. With Polars input, `split_rows_by_segmentation`,
+  `cross_sections`, `make_segments` and `stretch` are 3-5 times faster.
+- An explicit `n_jobs` reuses its thread pool instead of building one per
+  merge.
+- The extension is built with link-time optimisation (1.7 MB -> 1.1 MB).
+
+### Fixed
+
+- With Polars input, `segment_by_categories_and_slk_discontinuities` and the
+  `_true_` variant returned ids in sorted order, so they landed on the wrong
+  rows unless the input was already sorted.
+- Polars results of functions that run on pandas internally failed with
+  `TypeError` when a text column had a missing value.
+- `get_segments(..., summarise=False)` raised `UnboundLocalError`; it now
+  returns each row with the id of its segment.
+
+### Packaging
+
+- One `abi3` wheel per platform (Windows x86-64, Linux x86-64 and aarch64)
+  covers CPython 3.10 and newer, and is tested on 3.10-3.14. The README
+  install snippet selects these wheels.
+- Release candidates (`v0.10.0rc1`) are published as GitHub pre-releases.
+- The wheel check installs the wheel with its dependencies and runs a few
+  public calls.
+
+### Internal
+
+- `benchmarks/run.py` measures the time and peak memory of public calls;
+  `benchmarks/baseline-0.9.1.json` holds the 0.9.1 numbers.
+- `test/golden` pins 0.9.1 results for pandas input and checks Polars input
+  against them.
+- The legacy pandas merge survives as a test oracle in
+  `test/merge/_reference.py`.
+
 ## 0.9.1 - 2026-12-03
 
 ### Packaging
