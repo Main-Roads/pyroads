@@ -39,7 +39,7 @@ def agg_type_code(aggregation: Any) -> Tuple[int, float]:
     return aggregation.type.value, percentile
 
 
-def native_original_indices(index: pd.Index) -> Tuple[np.ndarray, Optional[pd.Index]]:
+def native_original_indices(index: pd.Index) -> Tuple[Optional[np.ndarray], Optional[pd.Index]]:
     """Return non-negative int64 row ids for the native merge, plus the labels they stand for.
 
     ``First`` picks the overlapping row with the smallest id, and
@@ -54,7 +54,11 @@ def native_original_indices(index: pd.Index) -> Tuple[np.ndarray, Optional[pd.In
       first overlapping row.
 
     When ids are not the labels themselves, ``labels[id]`` gives the label.
+    A default ``RangeIndex`` gives ``None``: row positions are the ids, and the
+    native code derives them without an array.
     """
+    if isinstance(index, pd.RangeIndex) and index.start == 0 and index.step == 1:
+        return None, None
     if len(index) == 0:
         return np.empty(0, dtype=np.int64), None
     if pd.api.types.is_numeric_dtype(index.dtype) and not pd.api.types.is_bool_dtype(index.dtype):
@@ -68,7 +72,7 @@ def native_original_indices(index: pd.Index) -> Tuple[np.ndarray, Optional[pd.In
         order = np.argsort(values, kind="stable")
         ranks = np.empty(len(index), dtype=np.int64)
         ranks[order] = np.arange(len(index), dtype=np.int64)
-        return ranks, index[order]
+        return ranks, index.take(order)
     return np.arange(len(index), dtype=np.int64), index
 
 

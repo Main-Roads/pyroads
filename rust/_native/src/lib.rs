@@ -6,6 +6,9 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods}
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+mod arrow_io;
+mod encode;
+
 #[cfg(test)]
 type OverlapResult = (Vec<i64>, Vec<i64>, Vec<f64>);
 
@@ -1146,6 +1149,15 @@ impl<V: Copy> OverlapTotals<V> {
 }
 
 /// Return the code with the largest total overlap; ties go to the first seen.
+/// A category code as the kernel reports it: -1 for a missing value.
+fn category_code(code: u32) -> i64 {
+    if code == encode::NONE {
+        -1
+    } else {
+        code as i64
+    }
+}
+
 fn keep_longest_code(pairs: impl Iterator<Item = (i64, f64)>) -> i64 {
     let mut totals = OverlapTotals::new();
     for (order, (code, overlap)) in pairs.enumerate() {
@@ -1196,7 +1208,7 @@ struct GroupedMerge<'a> {
     numeric_columns: Vec<&'a [f64]>,
     agg_types: &'a [i64],
     percentiles: &'a [f64],
-    category_columns: Vec<&'a [i64]>,
+    category_columns: Vec<&'a [u32]>,
 }
 
 impl GroupedMerge<'_> {
@@ -1344,7 +1356,7 @@ impl GroupedMerge<'_> {
                     categorical_rows[local * n_categorical + action] = keep_longest_code(
                         rows.iter()
                             .zip(&overlaps)
-                            .map(|(&row, &overlap)| (column[row], overlap)),
+                            .map(|(&row, &overlap)| (category_code(column[row]), overlap)),
                     );
                 }
             }
@@ -1433,140 +1445,278 @@ fn gather<T: Copy + Send + Sync>(values: &[T], order: Option<&[usize]>) -> Optio
     })
 }
 
-/// Merge every group in one call, releasing the GIL. Rows are labelled with
-/// group ids (-1 for no group) and need not be sorted. Returns row-major
-/// `(n_numeric, n_targets)` and `(n_categorical, n_targets)` results in target
-/// order; targets without a group or without overlaps get NaN / -1.
-/// `n_threads == 0` uses the global pool.
-#[pyfunction]
-#[pyo3(signature = (
-    target_ids, target_starts, target_ends, data_ids, data_starts, data_ends,
-    original_indices, numeric_values, agg_types, percentiles, category_codes, n_groups,
-    n_threads = 0
-))]
-#[allow(clippy::too_many_arguments)]
-fn merge_groups<'py>(
-    py: Python<'py>,
-    target_ids: PyReadonlyArray1<'py, i64>,
-    target_starts: PyReadonlyArray1<'py, f64>,
-    target_ends: PyReadonlyArray1<'py, f64>,
-    data_ids: PyReadonlyArray1<'py, i64>,
-    data_starts: PyReadonlyArray1<'py, f64>,
-    data_ends: PyReadonlyArray1<'py, f64>,
-    original_indices: PyReadonlyArray1<'py, i64>,
-    numeric_values: Vec<PyReadonlyArray1<'py, f64>>,
-    agg_types: PyReadonlyArray1<'py, i64>,
-    percentiles: PyReadonlyArray1<'py, f64>,
-    category_codes: Vec<PyReadonlyArray1<'py, i64>>,
+/// Flat merge inputs: one group id per row (-1 for none) and one slice per column.
+struct MergeInputs<'a> {
+    target_ids: &'a [i64],
+    target_starts: &'a [f64],
+    target_ends: &'a [f64],
+    data_ids: &'a [i64],
+    data_starts: &'a [f64],
+    data_ends: &'a [f64],
+    /// Labels whose order `First` follows; row positions when absent.
+    original_indices: Option<&'a [i64]>,
+    numeric: Vec<&'a [f64]>,
+    agg_types: &'a [i64],
+    percentiles: &'a [f64],
+    categories: Vec<&'a [u32]>,
     n_groups: usize,
-    n_threads: usize,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i64>>)> {
-    let target_ids = target_ids.as_slice()?;
-    let target_starts = target_starts.as_slice()?;
-    let target_ends = target_ends.as_slice()?;
-    let data_ids = data_ids.as_slice()?;
-    let data_starts = data_starts.as_slice()?;
-    let data_ends = data_ends.as_slice()?;
-    let original_indices = original_indices.as_slice()?;
-    let agg_types = agg_types.as_slice()?;
-    let percentiles = percentiles.as_slice()?;
-    let numeric_inputs = numeric_values
-        .iter()
-        .map(|column| column.as_slice())
-        .collect::<Result<Vec<_>, _>>()?;
-    let category_inputs = category_codes
-        .iter()
-        .map(|column| column.as_slice())
-        .collect::<Result<Vec<_>, _>>()?;
-    // Check lengths before reordering, since gathering indexes every array by row.
-    let n_targets = target_ids.len();
-    let n_data = data_ids.len();
-    if target_starts.len() != n_targets || target_ends.len() != n_targets {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "target id and interval arrays must have matching lengths",
-        ));
-    }
-    if data_starts.len() != n_data
-        || data_ends.len() != n_data
-        || original_indices.len() != n_data
-        || numeric_inputs.iter().any(|column| column.len() != n_data)
-        || category_inputs.iter().any(|column| column.len() != n_data)
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "data id, interval, index and value arrays must have matching lengths",
-        ));
-    }
-    if numeric_inputs.len() != agg_types.len() || percentiles.len() != agg_types.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "numeric values, agg_types and percentiles must have one entry per action",
-        ));
+}
+
+impl MergeInputs<'_> {
+    /// Check lengths before reordering, since gathering indexes every array by row.
+    fn check(&self) -> Result<(), &'static str> {
+        let n_targets = self.target_ids.len();
+        let n_data = self.data_ids.len();
+        if self.target_starts.len() != n_targets || self.target_ends.len() != n_targets {
+            return Err("target id and interval arrays must have matching lengths");
+        }
+        if self.data_starts.len() != n_data
+            || self.data_ends.len() != n_data
+            || self
+                .original_indices
+                .is_some_and(|indices| indices.len() != n_data)
+            || self.numeric.iter().any(|column| column.len() != n_data)
+            || self.categories.iter().any(|column| column.len() != n_data)
+        {
+            return Err("data id, interval, index and value arrays must have matching lengths");
+        }
+        if self.numeric.len() != self.agg_types.len()
+            || self.percentiles.len() != self.agg_types.len()
+        {
+            return Err("numeric values, agg_types and percentiles must have one entry per action");
+        }
+        Ok(())
     }
 
-    let run = || -> Result<(Vec<f64>, Vec<i64>), String> {
-        let (target_order, target_offsets) = group_order("target_ids", target_ids, n_groups)?;
-        let (data_order, data_offsets) = group_order("data_ids", data_ids, n_groups)?;
+    /// Merge every group; results are `(n_numeric, n_targets)` and
+    /// `(n_categorical, n_targets)` in target row order.
+    fn run(&self) -> Result<(Vec<f64>, Vec<i64>), String> {
+        let (target_order, target_offsets) =
+            group_order("target_ids", self.target_ids, self.n_groups)?;
+        let (data_order, data_offsets) = group_order("data_ids", self.data_ids, self.n_groups)?;
         let target_order = target_order.as_deref();
         let data_order = data_order.as_deref();
-        let sorted_target_starts = gather(target_starts, target_order);
-        let sorted_target_ends = gather(target_ends, target_order);
-        let sorted_data_starts = gather(data_starts, data_order);
-        let sorted_data_ends = gather(data_ends, data_order);
-        let sorted_original = gather(original_indices, data_order);
-        let sorted_numeric: Vec<Option<Vec<f64>>> = numeric_inputs
+        let sorted_target_starts = gather(self.target_starts, target_order);
+        let sorted_target_ends = gather(self.target_ends, target_order);
+        let sorted_data_starts = gather(self.data_starts, data_order);
+        let sorted_data_ends = gather(self.data_ends, data_order);
+        // Row positions in group order are the order itself.
+        let sorted_original = match (self.original_indices, data_order) {
+            (Some(indices), order) => gather(indices, order),
+            (None, Some(order)) => Some(order.iter().map(|&row| row as i64).collect()),
+            (None, None) => Some((0..self.data_ids.len() as i64).collect()),
+        };
+        let sorted_numeric: Vec<Option<Vec<f64>>> = self
+            .numeric
             .iter()
             .map(|column| gather(column, data_order))
             .collect();
-        let sorted_categories: Vec<Option<Vec<i64>>> = category_inputs
+        let sorted_categories: Vec<Option<Vec<u32>>> = self
+            .categories
             .iter()
             .map(|column| gather(column, data_order))
             .collect();
         let merge = GroupedMerge {
-            target_starts: sorted_target_starts.as_deref().unwrap_or(target_starts),
-            target_ends: sorted_target_ends.as_deref().unwrap_or(target_ends),
+            target_starts: sorted_target_starts
+                .as_deref()
+                .unwrap_or(self.target_starts),
+            target_ends: sorted_target_ends.as_deref().unwrap_or(self.target_ends),
             target_offsets: &target_offsets,
-            data_starts: sorted_data_starts.as_deref().unwrap_or(data_starts),
-            data_ends: sorted_data_ends.as_deref().unwrap_or(data_ends),
+            data_starts: sorted_data_starts.as_deref().unwrap_or(self.data_starts),
+            data_ends: sorted_data_ends.as_deref().unwrap_or(self.data_ends),
             data_offsets: &data_offsets,
-            original_indices: sorted_original.as_deref().unwrap_or(original_indices),
+            original_indices: sorted_original
+                .as_deref()
+                .or(self.original_indices)
+                .unwrap_or(&[]),
             numeric_columns: sorted_numeric
                 .iter()
-                .zip(&numeric_inputs)
+                .zip(&self.numeric)
                 .map(|(sorted, &column)| sorted.as_deref().unwrap_or(column))
                 .collect(),
-            agg_types,
-            percentiles,
+            agg_types: self.agg_types,
+            percentiles: self.percentiles,
             category_columns: sorted_categories
                 .iter()
-                .zip(&category_inputs)
+                .zip(&self.categories)
                 .map(|(sorted, &column)| sorted.as_deref().unwrap_or(column))
                 .collect(),
         };
         merge.validate()?;
         let (numeric_rows, categorical_rows) = merge.run();
+        let n_targets = self.target_ids.len();
         Ok((
             scatter_rows(
                 &numeric_rows,
-                agg_types.len(),
+                self.agg_types.len(),
                 target_order,
-                target_ids.len(),
+                n_targets,
                 MISSING,
             ),
             scatter_rows(
                 &categorical_rows,
-                category_inputs.len(),
+                self.categories.len(),
                 target_order,
-                target_ids.len(),
+                n_targets,
                 -1,
             ),
         ))
+    }
+}
+
+type MergeOutputs = (Vec<f64>, Vec<i64>, Vec<Vec<i64>>, usize);
+
+type MergeFramesResult = (
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+    Vec<Py<PyArray1<i64>>>,
+    usize,
+);
+
+type IdPair = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
+
+/// Shared group ids for the rows of two tables of key columns (-1 where a key
+/// is missing); used to test the encoder against pandas.
+#[pyfunction]
+fn group_ids<'py>(
+    py: Python<'py>,
+    target: &Bound<'py, PyAny>,
+    data: &Bound<'py, PyAny>,
+    nan_key_is_missing: bool,
+) -> PyResult<IdPair> {
+    let target = arrow_io::import_table(target)?;
+    let data = arrow_io::import_table(data)?;
+    if target.len() != data.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "both tables must hold the same key columns",
+        ));
+    }
+    let (target_ids, data_ids, _) = py
+        .detach(|| encode::group_ids(&target, &data, nan_key_is_missing))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok((
+        PyArray1::from_vec(py, target_ids).unbind(),
+        PyArray1::from_vec(py, data_ids).unbind(),
+    ))
+}
+
+/// Merge two tables in one call. ``target`` holds the key columns, then the
+/// interval start and end; ``data`` the same, then value columns.
+/// ``numeric_columns`` and ``category_columns`` give, per action, the
+/// position of its column among the value columns. Returns the numeric
+/// results ``(n_numeric, n_targets)``, the category codes
+/// ``(n_categorical, n_targets)`` (-1 for none), and for each categorical
+/// action the data row where each code first appears, and the number of groups.
+#[pyfunction]
+#[pyo3(signature = (
+    target, data, n_keys, numeric_columns, agg_types, percentiles, category_columns,
+    original_indices, nan_key_is_missing, n_threads = 0
+))]
+#[allow(clippy::too_many_arguments)]
+fn merge_frames<'py>(
+    py: Python<'py>,
+    target: &Bound<'py, PyAny>,
+    data: &Bound<'py, PyAny>,
+    n_keys: usize,
+    numeric_columns: Vec<usize>,
+    agg_types: PyReadonlyArray1<'py, i64>,
+    percentiles: PyReadonlyArray1<'py, f64>,
+    category_columns: Vec<usize>,
+    original_indices: Option<PyReadonlyArray1<'py, i64>>,
+    nan_key_is_missing: bool,
+    n_threads: usize,
+) -> PyResult<MergeFramesResult> {
+    let target = arrow_io::import_table(target)?;
+    let data = arrow_io::import_table(data)?;
+    if target.len() != n_keys + 2 || data.len() < n_keys + 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tables must hold the keys, then the interval start and end",
+        ));
+    }
+    let n_values = data.len() - n_keys - 2;
+    if numeric_columns
+        .iter()
+        .chain(&category_columns)
+        .any(|&column| column >= n_values)
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "an action refers to a value column that was not passed",
+        ));
+    }
+    let original_indices = match &original_indices {
+        Some(indices) => Some(indices.as_slice()?),
+        None => None,
     };
-    let (numeric, categorical) = py
+    let agg_types = agg_types.as_slice()?;
+    let percentiles = percentiles.as_slice()?;
+
+    let run = || -> Result<MergeOutputs, String> {
+        let (target_ids, data_ids, n_groups) =
+            encode::group_ids(&target[..n_keys], &data[..n_keys], nan_key_is_missing)?;
+        let target_starts = encode::as_f64(&target[n_keys])?;
+        let target_ends = encode::as_f64(&target[n_keys + 1])?;
+        let data_starts = encode::as_f64(&data[n_keys])?;
+        let data_ends = encode::as_f64(&data[n_keys + 1])?;
+        let values = &data[n_keys + 2..];
+        // Convert each value column once, however many actions use it.
+        let mut floats: HashMap<usize, std::borrow::Cow<[f64]>> = HashMap::new();
+        for &column in &numeric_columns {
+            if let std::collections::hash_map::Entry::Vacant(entry) = floats.entry(column) {
+                entry.insert(encode::as_f64(&values[column])?);
+            }
+        }
+        let mut categories: HashMap<usize, (Vec<u32>, Vec<i64>)> = HashMap::new();
+        for &column in &category_columns {
+            if categories.contains_key(&column) {
+                continue;
+            }
+            let mut codes = encode::factorize(&values[column], true)?;
+            let rows = codes
+                .first_seen
+                .iter()
+                .map(|&(_, row)| row as i64)
+                .collect();
+            categories.insert(column, (std::mem::take(&mut codes.parts[0]), rows));
+        }
+        let inputs = MergeInputs {
+            target_ids: &target_ids,
+            target_starts: &target_starts,
+            target_ends: &target_ends,
+            data_ids: &data_ids,
+            data_starts: &data_starts,
+            data_ends: &data_ends,
+            original_indices,
+            numeric: numeric_columns
+                .iter()
+                .map(|column| floats[column].as_ref())
+                .collect(),
+            agg_types,
+            percentiles,
+            categories: category_columns
+                .iter()
+                .map(|column| categories[column].0.as_slice())
+                .collect(),
+            n_groups,
+        };
+        inputs.check()?;
+        let (numeric, categorical) = inputs.run()?;
+        let first_rows = category_columns
+            .iter()
+            .map(|column| categories[column].1.clone())
+            .collect();
+        Ok((numeric, categorical, first_rows, n_groups))
+    };
+    let (numeric, categorical, first_rows, n_groups) = py
         .detach(|| with_threads(n_threads, run).and_then(|result| result))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
     Ok((
         PyArray1::from_vec(py, numeric).unbind(),
         PyArray1::from_vec(py, categorical).unbind(),
+        first_rows
+            .into_iter()
+            .map(|rows| PyArray1::from_vec(py, rows).unbind())
+            .collect(),
+        n_groups,
     ))
 }
 
@@ -2337,7 +2487,8 @@ fn segment_ids_by_true_discontinuity<'py>(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(merge_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(group_ids, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
     m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;
@@ -2381,7 +2532,7 @@ mod tests {
         numeric_values: Vec<f64>,
         agg_types: Vec<i64>,
         percentiles: Vec<f64>,
-        category_codes: Vec<i64>,
+        category_codes: Vec<u32>,
         n_categorical: usize,
     }
 
@@ -2625,7 +2776,7 @@ mod tests {
         case.percentiles = vec![0.3, 0.0];
         let values: Vec<f64> = (0..data_count).map(|row| (row % 13) as f64).collect();
         case.numeric_values = [values.clone(), values].concat();
-        case.category_codes = (0..data_count as i64).map(|row| row % 40).collect();
+        case.category_codes = (0..data_count as u32).map(|row| row % 40).collect();
         let merge = case.merge();
         merge.validate().unwrap();
         let serial = merge.run_with(false);
@@ -2781,7 +2932,7 @@ mod tests {
                 case.original_indices
                     .push(case.original_indices.len() as i64);
                 values.push((next() * 5.0).floor());
-                case.category_codes.push((next() * 4.0) as i64);
+                case.category_codes.push((next() * 4.0) as u32);
             }
             case.target_offsets.push(case.target_starts.len());
             case.data_offsets.push(case.data_starts.len());
