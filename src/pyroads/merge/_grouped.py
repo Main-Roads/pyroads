@@ -191,11 +191,16 @@ def merge_groups(
     ``(n_categorical, n_target)`` int64 array of category codes (-1 if none).
     """
     n_target = len(target_ids)
-    numeric_out = np.full((len(numeric_values), n_target), np.nan, dtype=np.float64)
-    categorical_out = np.full((len(category_codes), n_target), -1, dtype=np.int64)
+
+    def missing() -> Tuple[np.ndarray, np.ndarray]:
+        return (
+            np.full((len(numeric_values), n_target), np.nan, dtype=np.float64),
+            np.full((len(category_codes), n_target), -1, dtype=np.int64),
+        )
+
     n_groups = int(max(target_ids.max(initial=-1), data_ids.max(initial=-1))) + 1
     if n_groups == 0:
-        return numeric_out, categorical_out
+        return missing()
 
     agg_type_array = np.asarray(agg_types, dtype=np.int64)
     percentile_array = np.asarray(percentiles, dtype=np.float64)
@@ -247,6 +252,7 @@ def merge_groups(
     )
     if target_order is None:
         return np.ascontiguousarray(numeric_rows), np.ascontiguousarray(categorical_rows)
+    numeric_out, categorical_out = missing()
     numeric_out[:, target_order] = numeric_rows
     categorical_out[:, target_order] = categorical_rows
     return numeric_out, categorical_out
