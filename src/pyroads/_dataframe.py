@@ -67,11 +67,11 @@ def _column_to_polars(name: Any, series: pd.Series, pl: Any) -> Any:
     Columns Arrow cannot represent (such as mixed-type objects) keep the
     Python list conversion and its errors.
     """
-    try:
-        import pyarrow as pa
+    import pyarrow as pa
 
+    try:
         return pl.Series(name, pa.array(series, from_pandas=True))
-    except (ImportError, ValueError, TypeError):
+    except (ValueError, TypeError):
         values = [None if item is pd.NA else item for item in series.tolist()]
         return pl.Series(name, values)
 

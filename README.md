@@ -15,7 +15,9 @@ The current release workflow builds CPython 3.10, 3.11, 3.12, and 3.13 wheels
 for Windows x86-64, Linux x86-64, and Linux aarch64 (ARM64).
 
 These wheels include the Rust extension, so Windows and Databricks users do not
-need Rust or a C compiler installed locally.
+need Rust or a C compiler installed locally. pip installs the runtime
+dependencies: pandas, NumPy, pyarrow 14 or newer, `deprecated` and
+`requests`. Polars is optional (`pyroads[polars]`).
 
 #### Install the latest compatible wheel
 
