@@ -183,12 +183,14 @@ def get_segments(
 		# If an aggregation dictionary is provided to `summarise`, add the methods to the SLK method detailed in the previous step
 		if isinstance(summarise, dict):
 			agg_dict.update(summarise)
-	new_data = new_data.groupby(['segment_id'] + id_vars + split_at).agg(agg_dict)
-	new_data.columns = ["_".join(x) for x in new_data.columns]
-	new_data = new_data.rename(columns={'SLK_min': 'START_SLK', 'SLK_max': 'END_SLK', 'true_SLK_min': 'START_TRUE', 'true_SLK_max': 'END_TRUE'})  # pyright: ignore[reportCallIssue]
-	
-	start_cols = [col for col in ['START_SLK', 'START_TRUE'] if col in new_data.columns]
-	end_cols = [col for col in ['END_SLK', 'END_TRUE'] if col in new_data.columns]
+		new_data = new_data.groupby(['segment_id'] + id_vars + split_at).agg(agg_dict)
+		new_data.columns = ["_".join(x) for x in new_data.columns]
+		new_data = new_data.rename(columns={'SLK_min': 'START_SLK', 'SLK_max': 'END_SLK', 'true_SLK_min': 'START_TRUE', 'true_SLK_max': 'END_TRUE'})  # pyright: ignore[reportCallIssue]
+		start_cols = [col for col in ['START_SLK', 'START_TRUE'] if col in new_data.columns]
+		end_cols = [col for col in ['END_SLK', 'END_TRUE'] if col in new_data.columns]
+	else:
+		# Without a summary, return every row with the id of its segment.
+		start_cols, end_cols = [slk for slk in ['SLK', 'true_SLK'] if slk in SLKs], []
 	slks = start_cols + end_cols
 	
 	# Increment slk_ends by the observation length
@@ -202,8 +204,6 @@ def get_segments(
 		# Add the groupbys back to the columns
 		new_data = new_data.reset_index('segment_id', drop=True)
 		new_data = new_data.reset_index()
-	else:
-		new_data['segment_id'] = [i for i in range(len(new_data))]
 	
 	# After the aggregations are done, the missing data can go back to being NaN
 	new_data.loc[:, split_at] = new_data.loc[:, split_at].replace(-1, np.nan)
