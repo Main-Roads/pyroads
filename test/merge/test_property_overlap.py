@@ -5,6 +5,8 @@ import pytest
 
 from pyroads.merge import merge as merge_module
 
+from ._reference import on_slk_intervals_reference
+
 
 def _generate_segments(rng: random.Random, group_count: int, per_group: int):
     records = []
@@ -37,7 +39,7 @@ def _generate_data_segments(
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
-def test_overlaps_property_matches_legacy(seed: int):
+def test_overlaps_property_matches_reference(seed: int):
     rng = random.Random(seed)
     target = _generate_segments(rng, group_count=3, per_group=20)
     data = _generate_data_segments(rng, group_count=3, count=30, max_len=1000)
@@ -53,9 +55,16 @@ def test_overlaps_property_matches_legacy(seed: int):
             rename="sum",
             aggregation=merge_module.Aggregation.Sum(),
         ),
+        merge_module.Action("value", rename="avg_plain", aggregation=merge_module.Aggregation.Average()),
+        merge_module.Action("value", rename="max", aggregation=merge_module.Aggregation.Max()),
+        merge_module.Action("value", rename="min", aggregation=merge_module.Aggregation.Min()),
+        merge_module.Action("value", rename="spd", aggregation=merge_module.Aggregation.SumProportionOfData()),
+        merge_module.Action("value", rename="spt", aggregation=merge_module.Aggregation.SumProportionOfTarget()),
+        merge_module.Action("value", rename="p75", aggregation=merge_module.Aggregation.LengthWeightedPercentile(0.75)),
+        merge_module.Action("value", rename="imax", aggregation=merge_module.Aggregation.IndexOfMax()),
     ]
 
-    legacy = merge_module.on_slk_intervals(
+    native = merge_module.on_slk_intervals(
         target=target,
         data=data,
         join_left=["road"],
@@ -63,7 +72,7 @@ def test_overlaps_property_matches_legacy(seed: int):
         from_to=("slk_from", "slk_to"),
     )
 
-    optimized = merge_module.on_slk_intervals_optimized(
+    reference = on_slk_intervals_reference(
         target=target,
         data=data,
         join_left=["road"],
@@ -72,7 +81,7 @@ def test_overlaps_property_matches_legacy(seed: int):
     )
 
     pd.testing.assert_frame_equal(
-        legacy.sort_index(axis=1),
-        optimized.sort_index(axis=1),
+        native.sort_index(axis=1),
+        reference.sort_index(axis=1),
         check_dtype=False,
     )

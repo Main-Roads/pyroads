@@ -1,10 +1,8 @@
-"""The fast merge path handles any data index without falling back to the dense path."""
+"""The merge handles any data index and reports index labels."""
 
 import numpy as np
 import pandas as pd
-import pytest
-
-from pyroads.merge import Action, Aggregation, merge, on_slk_intervals
+from pyroads.merge import Action, Aggregation, on_slk_intervals
 
 
 def _frames(index):
@@ -31,15 +29,7 @@ ACTIONS = [
 ]
 
 
-def _never_dense(monkeypatch):
-    def fail(**kwargs):
-        raise AssertionError("the dense optimized path should not be used")
-
-    monkeypatch.setattr(merge, "on_slk_intervals_optimized", fail)
-
-
-def test_string_index_uses_fast_path_and_returns_labels(monkeypatch):
-    _never_dense(monkeypatch)
+def test_string_index_returns_labels():
     target, data = _frames(["w", "x", "y", "z"])
     result = on_slk_intervals(target, data, ["road"], ACTIONS, ("from", "to"))
     assert result["first"].tolist() == [1.0, 3.0, 4.0]
@@ -48,8 +38,7 @@ def test_string_index_uses_fast_path_and_returns_labels(monkeypatch):
     assert result["index_of_min"].tolist() == ["w", "y", "z"]
 
 
-def test_float_index_labels_are_not_truncated(monkeypatch):
-    _never_dense(monkeypatch)
+def test_float_index_labels_are_not_truncated():
     target, data = _frames([10.5, 20.7, 3.25, 7.0])
     result = on_slk_intervals(target, data, ["road"], ACTIONS, ("from", "to"))
     assert result["index_of_max"].tolist() == [20.7, 3.25, 7.0]
@@ -58,8 +47,7 @@ def test_float_index_labels_are_not_truncated(monkeypatch):
     assert result["first"].tolist() == [1.0, 3.0, 4.0]
 
 
-def test_negative_index_does_not_hide_max_and_min(monkeypatch):
-    _never_dense(monkeypatch)
+def test_negative_index_does_not_hide_max_and_min():
     target, data = _frames([-1, -2, -3, -4])
     result = on_slk_intervals(target, data, ["road"], ACTIONS, ("from", "to"))
     assert result["max"].tolist() == [2.0, 3.0, 4.0]
@@ -74,17 +62,6 @@ def test_index_of_max_is_nan_without_overlap():
     target.loc[3] = ["H3", 0.0, 1.0]
     result = on_slk_intervals(target, data, ["road"], ACTIONS, ("from", "to"))
     assert pd.isna(result["index_of_max"].iloc[3])
-
-
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-def test_deprecated_keep_longest_segment_on_strings_uses_fast_path(monkeypatch):
-    _never_dense(monkeypatch)
-    target, data = _frames(None)
-    actions = [Action("category", rename="segment", aggregation=Aggregation.KeepLongestSegment())]
-    result = on_slk_intervals(target, data, ["road"], actions, ("from", "to"))
-    assert result["segment"].iloc[0] in {"a", "b"}
-    assert result["segment"].iloc[1] == "c"
-    assert pd.isna(result["segment"].iloc[2])
 
 
 def test_string_index_matches_range_index():

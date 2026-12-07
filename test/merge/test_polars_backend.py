@@ -1,31 +1,12 @@
-"""Tests for the Polars-native interval merge implementation.
-
-These tests verify that on_slk_intervals_polars produces results identical
-to the pandas/Numba path (on_slk_intervals_numba), and that the
-type-detection dispatcher in on_slk_intervals_auto correctly routes Polars
-inputs to it.
-"""
+"""Polars input to ``on_slk_intervals`` gives the same results as pandas input."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from pyroads.merge import (
-    Action,
-    Aggregation,
-    is_polars_available,
-    on_slk_intervals_auto,
-    on_slk_intervals_numba,
-)
+from pyroads.merge import Action, Aggregation, on_slk_intervals
 
 pl = pytest.importorskip("polars")
-
-pytestmark = pytest.mark.skipif(
-    not is_polars_available(),
-    reason="polars not installed - install with: pip install pyroads.merge[polars]",
-)
-
-from pyroads.merge._polars_merge import on_slk_intervals_polars  # noqa: E402
 
 
 def make_test_data(
@@ -34,7 +15,7 @@ def make_test_data(
     data_per_group: int = 500,
     seed: int = 42,
 ) -> "tuple[pd.DataFrame, pd.DataFrame]":
-    """Generate synthetic test data (mirrors tests/test_numba_merge.py)."""
+    """Generate synthetic test data ."""
     rng = np.random.default_rng(seed)
     segment_len = 10
 
@@ -71,8 +52,8 @@ def make_test_data(
     return target, data
 
 
-class TestPolarsVsNumba:
-    """Compare the Polars-native implementation against the pandas/Numba path."""
+class TestPolarsVsPandas:
+    """Compare Polars input with pandas input."""
 
     @pytest.mark.parametrize(
         "aggregation,rename",
@@ -93,19 +74,19 @@ class TestPolarsVsNumba:
         target, data = make_test_data()
         actions = [Action("value", aggregation, rename)]
 
-        result_numba = on_slk_intervals_numba(
+        result_pandas = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         target_pl = pl.from_pandas(target)
         data_pl = pl.from_pandas(data)
-        result_polars = on_slk_intervals_polars(
+        result_polars = on_slk_intervals(
             target_pl, data_pl, ["road"], actions, ("slk_from", "slk_to")
         )
 
         np.testing.assert_allclose(
             result_polars[rename].to_numpy(),
-            result_numba[rename].to_numpy(),
+            result_pandas[rename].to_numpy(),
             rtol=1e-9,
             atol=1e-9,
             equal_nan=True,
@@ -115,16 +96,16 @@ class TestPolarsVsNumba:
         target, data = make_test_data()
         actions = [Action("category", Aggregation.KeepLongest(), "category_kl")]
 
-        result_numba = on_slk_intervals_numba(
+        result_pandas = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
         target_pl = pl.from_pandas(target)
         data_pl = pl.from_pandas(data)
-        result_polars = on_slk_intervals_polars(
+        result_polars = on_slk_intervals(
             target_pl, data_pl, ["road"], actions, ("slk_from", "slk_to")
         )
 
-        expected = result_numba["category_kl"].tolist()
+        expected = result_pandas["category_kl"].tolist()
         actual = result_polars["category_kl"].to_list()
         assert actual == expected
 
@@ -138,28 +119,28 @@ class TestPolarsVsNumba:
             Action("category", Aggregation.KeepLongest(), "category_kl"),
         ]
 
-        result_numba = on_slk_intervals_numba(
+        result_pandas = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
         target_pl = pl.from_pandas(target)
         data_pl = pl.from_pandas(data)
-        result_polars = on_slk_intervals_polars(
+        result_polars = on_slk_intervals(
             target_pl, data_pl, ["road"], actions, ("slk_from", "slk_to")
         )
 
         np.testing.assert_allclose(
             result_polars["value_lwa"].to_numpy(),
-            result_numba["value_lwa"].to_numpy(),
+            result_pandas["value_lwa"].to_numpy(),
             equal_nan=True,
         )
         np.testing.assert_allclose(
             result_polars["load_sum"].to_numpy(),
-            result_numba["load_sum"].to_numpy(),
+            result_pandas["load_sum"].to_numpy(),
             equal_nan=True,
         )
         assert (
             result_polars["category_kl"].to_list()
-            == result_numba["category_kl"].tolist()
+            == result_pandas["category_kl"].tolist()
         )
 
     def test_single_thread_matches_multi_thread(self):
@@ -172,10 +153,10 @@ class TestPolarsVsNumba:
         target_pl = pl.from_pandas(target)
         data_pl = pl.from_pandas(data)
 
-        result_seq = on_slk_intervals_polars(
+        result_seq = on_slk_intervals(
             target_pl, data_pl, ["road"], actions, ("slk_from", "slk_to"), n_jobs=1
         )
-        result_par = on_slk_intervals_polars(
+        result_par = on_slk_intervals(
             target_pl, data_pl, ["road"], actions, ("slk_from", "slk_to"), n_jobs=4
         )
 
@@ -192,7 +173,7 @@ class TestPolarsVsNumba:
         )
         actions = [Action("value", Aggregation.Sum(), "value_sum")]
 
-        result = on_slk_intervals_polars(
+        result = on_slk_intervals(
             pl.from_pandas(target),
             pl.from_pandas(data),
             ["road"],
@@ -202,17 +183,17 @@ class TestPolarsVsNumba:
         assert np.isnan(result["value_sum"].to_numpy()).all()
 
 
-class TestAutoDispatchRoutesToPolars:
-    def test_on_slk_intervals_auto_detects_polars(self):
+class TestDispatchRoutesToPolars:
+    def test_on_slk_intervals_detects_polars(self):
         target, data = make_test_data(
             n_groups=2, targets_per_group=20, data_per_group=80
         )
         actions = [Action("value", Aggregation.Sum(), "value_sum")]
 
-        result_pandas = on_slk_intervals_numba(
+        result_pandas = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_auto = on_slk_intervals_auto(
+        result_auto = on_slk_intervals(
             pl.from_pandas(target),
             pl.from_pandas(data),
             ["road"],
@@ -233,7 +214,7 @@ class TestAutoDispatchRoutesToPolars:
         actions = [Action("value", Aggregation.Sum(), "value_sum")]
 
         with pytest.raises(TypeError):
-            on_slk_intervals_auto(
+            on_slk_intervals(
                 pl.from_pandas(target),
                 data,  # pandas, mismatched with polars target
                 ["road"],

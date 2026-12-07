@@ -1,6 +1,7 @@
 """Test verbose parameter functionality"""
 
 import pandas as pd
+import pytest
 import pyroads.merge.merge as merge
 from io import StringIO
 import sys
@@ -112,8 +113,7 @@ def test_verbose_true_shows_output():
     sys.stdout = old_stdout
     output = captured_output.getvalue()
 
-    # Categorical actions use the native-capable optimized path.
-    assert "[pyroads.merge] Numba sparse merge" in output
+    assert "[pyroads.merge] Merging" in output
     assert "action(s)" in output
     assert "group(s)" in output
 
@@ -123,8 +123,8 @@ def test_verbose_true_shows_output():
     assert "pavement_type" in result.columns
 
 
-def test_verbose_legacy_path():
-    """Test that verbose parameter works with legacy path"""
+def test_legacy_true_is_rejected():
+    """The legacy implementation was removed; asking for it fails clearly."""
 
     segmentation = pd.DataFrame(
         columns=["road_no", "carriageway", "slk_from", "slk_to"],
@@ -140,18 +140,14 @@ def test_verbose_legacy_path():
         ],
     )
 
-    # Legacy path should not crash with verbose parameter
-    result = merge.on_slk_intervals(
-        target=segmentation,
-        data=pavement_data,
-        join_left=["road_no", "carriageway"],
-        column_actions=[
-            merge.Action("pavement_width", merge.Aggregation.LengthWeightedAverage()),
-        ],
-        from_to=("slk_from", "slk_to"),
-        legacy=True,
-        verbose=False,
-    )
-
-    assert len(result) == 1
-    assert "pavement_width" in result.columns
+    with pytest.raises(ValueError, match="legacy"):
+        merge.on_slk_intervals(
+            target=segmentation,
+            data=pavement_data,
+            join_left=["road_no", "carriageway"],
+            column_actions=[
+                merge.Action("pavement_width", merge.Aggregation.LengthWeightedAverage()),
+            ],
+            from_to=("slk_from", "slk_to"),
+            legacy=True,
+        )

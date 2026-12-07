@@ -1,5 +1,4 @@
 import pandas as pd
-import pytest
 import pyroads.merge.merge as merge
 
 
@@ -35,21 +34,16 @@ def test_keep_longest():
             "cwy",
             "slk_from",
             "slk_to",
-            "measure longest segment",
             "measure longest value",
-            "category longest segment",
             "category longest value",
         ],
         data=[
-            ["H001", "L", 0, 100, 1.0, 1.0, "A", "A"],
-            ["H001", "L", 100, 200, 1.0, 1.0, "A", "B"],
-            ["H001", "L", 200, 300, 4.0, 5.0, "B", "C"],
-            ["H001", "L", 300, 400, 8.0, 8.0, "F", "F"],
+            ["H001", "L", 0, 100, 1.0, "A"],
+            ["H001", "L", 100, 200, 1.0, "B"],
+            ["H001", "L", 200, 300, 5.0, "C"],
+            ["H001", "L", 300, 400, 8.0, "F"],
         ],
     )
-
-    with pytest.deprecated_call():
-        deprecated_keep_longest_segment = merge.Aggregation.KeepLongestSegment()
 
     res = merge.on_slk_intervals(
         segments,
@@ -58,18 +52,8 @@ def test_keep_longest():
         [
             merge.Action(
                 "measure",
-                rename="measure longest segment",
-                aggregation=deprecated_keep_longest_segment,
-            ),
-            merge.Action(
-                "measure",
                 rename="measure longest value",
                 aggregation=merge.Aggregation.KeepLongest(),
-            ),
-            merge.Action(
-                "category",
-                rename="category longest segment",
-                aggregation=deprecated_keep_longest_segment,
             ),
             merge.Action(
                 "category",
