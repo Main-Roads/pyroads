@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from functools import wraps
-from typing import Any, Callable
+import inspect
+from typing import Any, Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -46,11 +47,13 @@ def _polars_column_to_pandas(series: Any, pl: Any) -> Any:
 
 
 def _pandas_numpy_column(series: pd.Series) -> Any:
-    """Integer, float and boolean NumPy columns as arrays that Polars reads like their Python lists."""
+    """Integer, float and boolean NumPy columns as arrays; unsigned integers keep their width."""
     dtype = series.dtype
     if isinstance(dtype, np.dtype):
         if dtype.kind == "i":
             return series.to_numpy().astype(np.int64, copy=False)
+        if dtype.kind == "u":
+            return series.to_numpy()
         if dtype.kind == "f":
             return series.to_numpy().astype(np.float64, copy=False)
         if dtype.kind == "b":
@@ -96,8 +99,17 @@ def _to_polars(value: Any, pl: Any) -> Any:
     return value
 
 
-def supports_pandas_and_polars(function: Callable[..., Any]) -> Callable[..., Any]:
-    """Allow a public pandas implementation to accept eager Polars frames."""
+def supports_pandas_and_polars(
+    function: Callable[..., Any], *, rows_of: Optional[str] = None
+) -> Callable[..., Any]:
+    """Allow a public pandas implementation to accept eager Polars frames.
+
+    ``rows_of`` names the argument whose rows a Series result describes. The
+    pandas implementation may return such a Series in another order, aligned
+    by index; Polars frames have no index, so the result is put back in the
+    argument's row order before conversion.
+    """
+    signature = inspect.signature(function) if rows_of else None
 
     @wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -107,10 +119,12 @@ def supports_pandas_and_polars(function: Callable[..., Any]) -> Callable[..., An
             return function(*args, **kwargs)
 
         pl = _polars_module()
-        result = function(
-            *(_to_pandas(value) for value in args),
-            **{key: _to_pandas(value) for key, value in kwargs.items()},
-        )
+        pandas_args = [_to_pandas(value) for value in args]
+        pandas_kwargs = {key: _to_pandas(value) for key, value in kwargs.items()}
+        result = function(*pandas_args, **pandas_kwargs)
+        if signature is not None and rows_of is not None and isinstance(result, pd.Series):
+            frame = signature.bind(*pandas_args, **pandas_kwargs).arguments[rows_of]
+            result = result.reindex(frame.index)
         return _to_polars(result, pl)
 
     return wrapper
