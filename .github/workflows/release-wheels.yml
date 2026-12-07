@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build, for example v0.7.0"
+        description: "Release tag to build, for example v0.10.0 or v0.10.0rc1"
         required: true
         type: string
 
@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -29,12 +30,21 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          import re
           import tomllib
+
+          # Python spells a release candidate 0.10.0rc1, Cargo 0.10.0-rc.1;
+          # compare both in the Python form.
+          def normalise(version):
+              match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-?(a|b|rc)\.?(\d+))?", version)
+              if match is None:
+                  raise SystemExit(f"Unsupported version {version!r}")
+              release, stage, number = match.groups()
+              return release + (f"{stage}{number}" if stage else "")
 
           tag = os.environ["RELEASE_TAG"]
           if not tag.startswith("v") or len(tag) == 1:
               raise SystemExit(f"Release tag must look like v<version>, got {tag!r}")
-          expected = tag[1:]
 
           with open("pyproject.toml", "rb") as file:
               project_version = tomllib.load(file)["project"]["version"]
@@ -49,25 +59,85 @@ jobs:
           )
 
           versions = {
-              "tag": expected,
+              "tag": tag[1:],
               "pyproject.toml": project_version,
               "Cargo.toml": cargo_version,
               "Cargo.lock": lock_version,
           }
-          if len(set(versions.values())) != 1:
+          normalised = {name: normalise(value) for name, value in versions.items()}
+          if len(set(normalised.values())) != 1:
               raise SystemExit(f"Release versions do not match: {versions}")
-          print(f"Validated release version {expected}")
+          version = normalised["tag"]
+          print(f"Validated release version {version}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"version={expected}\n")
+              output.write(f"version={version}\n")
+              prerelease = re.search(r"(a|b|rc)\d+$", version) is not None
+              output.write(f"prerelease={str(prerelease).lower()}\n")
           PY
 
-  windows:
+  build:
     needs: version
-    runs-on: windows-latest
+    runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # One abi3 wheel per platform covers CPython 3.10 and newer. aarch64
+        # builds on a native Arm runner, like the other platforms.
+        platform:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            manylinux: "2014"
+            interpreter: /opt/python/cp310-cp310/bin/python
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2014"
+            interpreter: /opt/python/cp310-cp310/bin/python
+          - name: windows-x64
+            runner: windows-latest
+            target: x64
+            manylinux: ""
+            interpreter: python
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          args: --release --out dist --interpreter ${{ matrix.platform.interpreter }}
+      - name: Check wheel tag
+        shell: bash
+        run: |
+          count=$(find dist -maxdepth 1 -type f -name '*-cp310-abi3-*.whl' | wc -l)
+          test "$count" -eq 1
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  validate:
+    needs: [version, build]
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - name: windows-x64
+            runner: windows-latest
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -75,80 +145,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Build Windows wheel
-        uses: PyO3/maturin-action@v1
+      - name: Download wheel
+        uses: actions/download-artifact@v5
         with:
-          target: x64
-          args: --release --out dist --interpreter python
+          name: wheel-${{ matrix.platform.name }}
+          path: dist
       - name: Validate wheel
-        shell: pwsh
-        run: |
-          $wheel = Get-ChildItem -Path dist -Filter *.whl | Select-Object -First 1
-          if ($null -eq $wheel) { throw "No wheel was produced" }
-          python scripts/validate_wheel.py $wheel.FullName --expected-version "${{ needs.version.outputs.version }}"
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-windows-cp${{ matrix.python-version }}
-          path: dist/*.whl
-          if-no-files-found: error
-
-  linux:
-    needs: version
-    runs-on: ${{ matrix.arch.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # aarch64 builds on a native Arm runner so validate_wheel.py can
-        # import the wheel it just built.
-        arch:
-          - name: x86_64
-            runner: ubuntu-latest
-          - name: aarch64
-            runner: ubuntu-24.04-arm
-        python:
-          - tag: cp310
-            version: "3.10"
-            directory: cp310-cp310
-          - tag: cp311
-            version: "3.11"
-            directory: cp311-cp311
-          - tag: cp312
-            version: "3.12"
-            directory: cp312-cp312
-          - tag: cp313
-            version: "3.13"
-            directory: cp313-cp313
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-      - name: Set up validation Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python.version }}
-      - name: Build manylinux ${{ matrix.arch.name }} wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.arch.name }}
-          manylinux: "2014"
-          args: >-
-            --release --out dist
-            --interpreter /opt/python/${{ matrix.python.directory }}/bin/python
-      - name: Validate wheel
+        shell: bash
         run: |
           wheel=$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)
           test -n "$wheel"
           python scripts/validate_wheel.py "$wheel" \
             --expected-version "${{ needs.version.outputs.version }}"
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-linux-${{ matrix.arch.name }}-${{ matrix.python.tag }}
-          path: dist/*.whl
-          if-no-files-found: error
 
   publish:
-    needs: [version, windows, linux]
+    needs: [version, validate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -164,17 +175,22 @@ jobs:
       - name: Check wheel set
         run: |
           count=$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)
-          test "$count" -eq 12
+          test "$count" -eq 3
           test "$(find dist -maxdepth 1 -type f -name '*.whl' -printf '%f\n' | sort | uniq | wc -l)" -eq "$count"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ format('v{0}', needs.version.outputs.version) }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/*.whl --clobber
           else
+            flags=()
+            # Release candidates never become the "latest" release that the
+            # README install snippet downloads.
+            if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
             gh release create "$RELEASE_TAG" dist/*.whl \
               --title "pyroads $RELEASE_TAG" \
-              --generate-notes
+              --generate-notes "${flags[@]}"
           fi

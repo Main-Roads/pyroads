@@ -19,6 +19,9 @@ def main() -> None:
     wheel = args.wheel.resolve()
     if not wheel.is_file() or wheel.suffix != ".whl":
         raise SystemExit(f"Wheel does not exist: {wheel}")
+    # One stable-ABI wheel per platform serves every supported CPython.
+    if "-cp310-abi3-" not in wheel.name:
+        raise SystemExit(f"Expected a cp310-abi3 wheel, got {wheel.name}")
 
     with zipfile.ZipFile(wheel) as archive:
         bad_member = archive.testzip()
@@ -33,12 +36,10 @@ def main() -> None:
             [python, "-m", "pip", "install", "--disable-pip-version-check", "--upgrade", "pip"],
             check=True,
         )
+        # Install with the declared dependencies, so a missing or wrong
+        # requirement fails here rather than for users.
         subprocess.run(
-            [python, "-m", "pip", "install", "--disable-pip-version-check", "numpy"],
-            check=True,
-        )
-        subprocess.run(
-            [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", str(wheel)],
+            [python, "-m", "pip", "install", "--disable-pip-version-check", str(wheel)],
             check=True,
         )
 
@@ -54,6 +55,32 @@ assert pyroads.__backend__ == "rust"
 assert pathlib.Path(native.__file__).resolve().suffix in {".pyd", ".so"}
 result = native.cumulative_p(np.array([1.0, 2.0, 3.0]))
 assert result.shape == (2,)
+
+import pandas as pd
+from pyroads import merge, segmenter
+
+target = pd.DataFrame({"road": ["H1", "H1", "H2"], "slk_from": [0.0, 1.0, 0.0], "slk_to": [1.0, 2.0, 1.0]})
+data = pd.DataFrame({
+    "road": ["H1", "H1", None],
+    "slk_from": [0.0, 0.5, 0.0],
+    "slk_to": [0.5, 2.0, 1.0],
+    "surface": ["AC", None, "SS"],
+    "iri": [2.0, 3.0, 9.0],
+})
+merged = merge.on_slk_intervals(
+    target,
+    data,
+    ["road"],
+    [
+        merge.Action("surface", merge.Aggregation.KeepLongest()),
+        merge.Action("iri", merge.Aggregation.Max(), rename="iri_max"),
+    ],
+    ("slk_from", "slk_to"),
+)
+assert merged["iri_max"].tolist()[:2] == [3.0, 3.0], merged
+assert merged["surface"].iloc[0] == "AC" and pd.isna(merged["surface"].iloc[2]), merged
+ids = segmenter.segment_by_categories_and_slk_discontinuities(target, ["road"], ("slk_from", "slk_to"))
+assert ids.tolist() == [0, 0, 1], ids
 print(f"pyroads {pyroads.__version__}")
 print(f"backend: {pyroads.backend()}")
 print(f"native: {native.__file__}")

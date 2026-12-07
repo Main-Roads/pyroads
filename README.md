@@ -9,10 +9,12 @@ linear road-asset data. It consolidates the former `segmenter`,
 ### Precompiled release wheels
 
 Precompiled wheels are published on the
-[GitHub Releases page](https://github.com/Main-Roads/pyroads/releases). Choose
-the wheel matching your Python version, operating system, and architecture.
-The current release workflow builds CPython 3.10, 3.11, 3.12, and 3.13 wheels
-for Windows x86-64, Linux x86-64, and Linux aarch64 (ARM64).
+[GitHub Releases page](https://github.com/Main-Roads/pyroads/releases). Each
+release has one wheel per platform: Windows x86-64, Linux x86-64 and Linux
+aarch64 (ARM64). The wheels use CPython's stable ABI (`abi3`), so the same
+wheel installs on CPython 3.10 and newer (regular, not free-threaded builds);
+releases are tested on CPython 3.10 to 3.14. Other platforms, such as macOS,
+need a source build with a Rust toolchain.
 
 These wheels include the Rust extension, so Windows and Databricks users do not
 need Rust or a C compiler installed locally. pip installs the runtime
@@ -22,21 +24,25 @@ dependencies: pandas, NumPy, pyarrow 14 or newer, `deprecated` and
 #### Install the latest compatible wheel
 
 The following notebook-friendly snippet selects the latest release and the
-wheel matching the running CPython version, platform, and architecture:
+wheel matching the running platform and architecture:
 
 ```python
 import platform
 import sys
 import requests
 
-pyver = f"cp{sys.version_info.major}{sys.version_info.minor}"
+if sys.version_info < (3, 10):
+	raise RuntimeError("pyroads needs Python 3.10 or newer")
 
 if sys.platform == "win32":
 	platform_tag = "win_amd64"
 elif sys.platform.startswith("linux"):
 	platform_tag = f"manylinux_2_17_{platform.machine()}"
 else:
-	raise RuntimeError(f"Unsupported platform: {sys.platform}")
+	raise RuntimeError(
+		f"No pyroads wheel for {sys.platform}; wheels exist for Windows x86-64 "
+		"and Linux x86-64/aarch64"
+	)
 
 release = requests.get(
 	"https://api.github.com/repos/Main-Roads/pyroads/releases/latest"
@@ -44,7 +50,7 @@ release = requests.get(
 wheel_url = next(
 	asset["browser_download_url"]
 	for asset in release["assets"]
-	if f"-{pyver}-" in asset["name"]
+	if "-abi3-" in asset["name"]
 	and platform_tag in asset["name"]
 )
 
@@ -291,9 +297,8 @@ rm -rf /tmp/pyroads-dist
 uv build --out-dir /tmp/pyroads-dist
 ```
 
-The wheel should contain a platform-specific file named like
-`pyroads/_native.cpython-311-x86_64-linux-gnu.so` (the suffix varies by
-operating system and Python version). The source distribution should contain
+The wheel should be tagged `cp310-abi3` and contain the extension as
+`pyroads/_native.abi3.so` on Linux or `pyroads/_native.pyd` on Windows. The source distribution should contain
 `rust/_native/Cargo.toml` and `rust/_native/src/lib.rs`.
 
 Inspect the artifacts from the command line:
