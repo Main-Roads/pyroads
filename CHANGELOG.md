@@ -15,8 +15,10 @@
   and `is_polars_available`. Pass Polars frames straight to
   `on_slk_intervals`; `on_slk_intervals_polars(..., n_jobs=4)` becomes
   `on_slk_intervals(..., n_jobs=4)`, which now works for pandas too.
-- `on_slk_intervals(legacy=True)` raises `ValueError`; `legacy=False` is still
-  accepted until 1.0.
+- The `legacy` argument of `on_slk_intervals` is deprecated and has no effect:
+  passing it (`True` or `False`) emits a `DeprecationWarning` and runs the
+  native merge, since the legacy dense implementation was removed. It will
+  be removed in 1.0.
 - `Aggregation.KeepLongestSegment()`, deprecated since 0.1.0, is removed; use
   `Aggregation.KeepLongest()`.
 - For Polars input, missing results are `null` instead of NaN: merge results

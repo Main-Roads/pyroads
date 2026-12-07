@@ -160,8 +160,9 @@ result = on_slk_intervals(
 `target` and `data` (with the optional `polars` extra), and returns the same
 type. Both merge every join group in a single native call and return
 identical results. Rows whose join key contains a missing value are not
-matched and receive empty results. The `legacy` argument is accepted only as
-`legacy=False`; the legacy implementation was removed in 0.10.
+matched and receive empty results. The `legacy` argument is deprecated: it is
+still accepted, but it warns and has no effect, since the legacy
+implementation was removed in 0.10. It will be removed in 1.0.
 
 #### Threads
 

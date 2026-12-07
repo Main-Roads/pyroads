@@ -1,4 +1,5 @@
 import os
+import warnings
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
@@ -218,7 +219,7 @@ def on_slk_intervals(
     join_left: List[str],
     column_actions: List[Action],
     from_to: Tuple[str, str],
-    legacy: bool = False,
+    legacy: Optional[bool] = None,
     verbose: bool = False,
     n_jobs: Optional[int] = None,
 ) -> Any:
@@ -236,8 +237,9 @@ def on_slk_intervals(
         column_actions: Sequence of Action instances describing aggregations.
         from_to: Tuple containing the start and end column names for intervals
             (half-open: start inclusive, end exclusive).
-        legacy: Accepted for compatibility and must be False. The legacy
-            implementation was removed in pyroads 0.10.
+        legacy: Deprecated and ignored; passing it warns. The legacy dense
+            implementation was removed in pyroads 0.10, and both values use the
+            native merge. The argument will be removed in pyroads 1.0.
         verbose: If True, prints diagnostic messages.
         n_jobs: Number of native worker threads. Defaults to the global pool,
             sized by ``RAYON_NUM_THREADS`` or the number of CPUs.
@@ -249,9 +251,12 @@ def on_slk_intervals(
         >>> result = on_slk_intervals(target, data, ["road"], actions, ("from", "to"))
         >>> result = on_slk_intervals(target, data, ["road"], actions, ("from", "to"), n_jobs=4)
     """
-    if legacy:
-        raise ValueError(
-            "The legacy merge implementation was removed in pyroads 0.10; omit `legacy=`."
+    if legacy is not None:
+        warnings.warn(
+            "`legacy` is deprecated and has no effect: pyroads 0.10 always uses the native merge. "
+            "Omit the argument; it will be removed in pyroads 1.0.",
+            DeprecationWarning,
+            stacklevel=2,
         )
     if n_jobs is not None and (isinstance(n_jobs, bool) or not isinstance(n_jobs, int) or n_jobs < 1):
         raise ValueError("`n_jobs` must be a positive integer.")
