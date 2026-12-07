@@ -20,13 +20,14 @@ requires-python = ">=3.10"
 dependencies = [
   "pandas",
   "numpy",
+  "pyarrow>=14",
   "deprecated",
   "requests",
 ]
 
 [project.optional-dependencies]
 polars = ["polars"]
-dev = ["pytest", "pre-commit", "ruff", "pyright", "pyarrow"]
+dev = ["pytest", "pre-commit", "ruff", "pyright"]
 
 [tool.maturin]
 manifest-path = "rust/_native/Cargo.toml"
