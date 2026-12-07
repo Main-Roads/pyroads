@@ -6,6 +6,7 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods}
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+#[cfg(test)]
 type OverlapResult = (Vec<i64>, Vec<i64>, Vec<f64>);
 
 const AGG_AVERAGE: i64 = 3;
@@ -35,24 +36,6 @@ where
         (0..count).into_par_iter().map(f).collect()
     } else {
         (0..count).map(f).collect()
-    }
-}
-
-fn for_each_indexed_mut<T, F>(items: &mut [T], parallel: bool, f: F)
-where
-    T: Send,
-    F: Fn(usize, &mut T) + Sync + Send,
-{
-    if parallel {
-        items
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(index, item)| f(index, item));
-    } else {
-        items
-            .iter_mut()
-            .enumerate()
-            .for_each(|(index, item)| f(index, item));
     }
 }
 
@@ -386,27 +369,6 @@ fn longest_overlap_positions_impl(
     positions
 }
 
-#[pyfunction]
-fn longest_overlap_positions<'py>(
-    py: Python<'py>,
-    output_from: PyReadonlyArray1<'py, f64>,
-    output_to: PyReadonlyArray1<'py, f64>,
-    source_from: PyReadonlyArray1<'py, f64>,
-    source_to: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray1<i64>>> {
-    let output_from = output_from.as_slice()?;
-    let output_to = output_to.as_slice()?;
-    let source_from = source_from.as_slice()?;
-    let source_to = source_to.as_slice()?;
-    if output_from.len() != output_to.len() || source_from.len() != source_to.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "interval start and end arrays must have matching lengths",
-        ));
-    }
-    let positions = longest_overlap_positions_impl(output_from, output_to, source_from, source_to);
-    Ok(PyArray1::from_vec(py, positions).unbind())
-}
-
 /// Longest-overlap search for many groups in one call. Group `g` matches
 /// outputs `output_offsets[g]..output_offsets[g + 1]` against source rows
 /// `source_starts[g]..source_ends[g]`. Returns absolute source positions, or
@@ -610,33 +572,6 @@ impl<'a> OverlayEvents<'a> {
         }
         rows
     }
-}
-
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn overlay_events<'py>(
-    py: Python<'py>,
-    event_measure_true: PyReadonlyArray1<'py, f64>,
-    event_measure_slk: PyReadonlyArray1<'py, f64>,
-    event_type: PyReadonlyArray1<'py, i64>,
-    event_df_num: PyReadonlyArray1<'py, i64>,
-    event_original_index: PyReadonlyArray1<'py, i64>,
-) -> PyResult<(
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<i64>>,
-)> {
-    let events = OverlayEvents::new(
-        event_measure_true.as_slice()?,
-        event_measure_slk.as_slice()?,
-        event_type.as_slice()?,
-        event_df_num.as_slice()?,
-        event_original_index.as_slice()?,
-    )?;
-    Ok(events.sweep(0, events.measure_true.len()).into_python(py))
 }
 
 /// Sweep every group in one call, releasing the GIL. Returns the six arrays
@@ -1136,7 +1071,8 @@ impl<'a> OverlapIndex<'a> {
 }
 
 /// Return every overlapping `(target, data, overlap)` triple, targets in
-/// order and each target's pairs in order of data end.
+/// order and each target's pairs in order of data end (tests only).
+#[cfg(test)]
 fn find_overlaps(
     tgt_starts: &[f64],
     tgt_ends: &[f64],
@@ -1158,210 +1094,6 @@ fn find_overlaps(
         });
     }
     (target_indices, data_indices, overlap_lengths)
-}
-
-#[pyfunction]
-fn find_overlapping_intervals<'py>(
-    py: Python<'py>,
-    tgt_starts: PyReadonlyArray1<'py, f64>,
-    tgt_ends: PyReadonlyArray1<'py, f64>,
-    data_starts: PyReadonlyArray1<'py, f64>,
-    data_ends: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(Py<PyArray1<i64>>, Py<PyArray1<i64>>, Py<PyArray1<f64>>)> {
-    let tgt_starts = tgt_starts.as_slice()?;
-    let tgt_ends = tgt_ends.as_slice()?;
-    let data_starts = data_starts.as_slice()?;
-    let data_ends = data_ends.as_slice()?;
-
-    if tgt_starts.len() != tgt_ends.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "target start and end arrays must have the same length",
-        ));
-    }
-    if data_starts.len() != data_ends.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "data start and end arrays must have the same length",
-        ));
-    }
-
-    let (target_indices, data_indices, overlap_lengths) =
-        find_overlaps(tgt_starts, tgt_ends, data_starts, data_ends);
-
-    Ok((
-        PyArray1::from_vec(py, target_indices).unbind(),
-        PyArray1::from_vec(py, data_indices).unbind(),
-        PyArray1::from_vec(py, overlap_lengths).unbind(),
-    ))
-}
-
-#[pyfunction]
-fn aggregate_all_targets_numeric<'py>(
-    py: Python<'py>,
-    n_targets: usize,
-    target_indices: PyReadonlyArray1<'py, i64>,
-    data_indices: PyReadonlyArray1<'py, i64>,
-    overlap_lengths: PyReadonlyArray1<'py, f64>,
-    values: PyReadonlyArray1<'py, f64>,
-    data_lengths: PyReadonlyArray1<'py, f64>,
-    original_indices: PyReadonlyArray1<'py, i64>,
-    target_lengths: PyReadonlyArray1<'py, f64>,
-    agg_type: i64,
-    percentile: f64,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let target_indices = target_indices.as_slice()?;
-    let data_indices = data_indices.as_slice()?;
-    let overlap_lengths = overlap_lengths.as_slice()?;
-    let values = values.as_slice()?;
-    let data_lengths = data_lengths.as_slice()?;
-    let original_indices = original_indices.as_slice()?;
-    let target_lengths = target_lengths.as_slice()?;
-    if target_indices.len() != data_indices.len() || target_indices.len() != overlap_lengths.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "overlap arrays must have matching lengths",
-        ));
-    }
-    if values.len() != data_lengths.len() || values.len() != original_indices.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "data arrays must have matching lengths",
-        ));
-    }
-    if target_lengths.len() != n_targets {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "target_lengths must match n_targets",
-        ));
-    }
-
-    let mut offsets = vec![0usize; n_targets + 1];
-    for &target_index in target_indices {
-        if target_index < 0 || target_index as usize >= n_targets {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "target index is out of bounds",
-            ));
-        }
-        offsets[target_index as usize + 1] += 1;
-    }
-    for target in 0..n_targets {
-        offsets[target + 1] += offsets[target];
-    }
-    let mut grouped_data_indices = vec![0usize; data_indices.len()];
-    let mut grouped_overlaps = vec![0.0; overlap_lengths.len()];
-    let mut positions = offsets[..n_targets].to_vec();
-    for (position, (&target_index, &data_index)) in
-        target_indices.iter().zip(data_indices).enumerate()
-    {
-        if data_index < 0 || data_index as usize >= values.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "data index is out of bounds",
-            ));
-        }
-        let target = target_index as usize;
-        let output_position = positions[target];
-        grouped_data_indices[output_position] = data_index as usize;
-        grouped_overlaps[output_position] = overlap_lengths[position];
-        positions[target] += 1;
-    }
-
-    let mut results = vec![f64::NAN; n_targets];
-    for_each_indexed_mut(
-        &mut results,
-        n_targets >= PARALLEL_MIN_ITEMS,
-        |target, result| {
-            let start = offsets[target];
-            let end = offsets[target + 1];
-            if start == end {
-                return;
-            }
-            let mut target_values = Vec::with_capacity(end - start);
-            let mut target_overlaps = Vec::with_capacity(end - start);
-            let mut target_data_lengths = Vec::with_capacity(end - start);
-            let mut target_original_indices = Vec::with_capacity(end - start);
-            for position in start..end {
-                let data_index = grouped_data_indices[position];
-                target_values.push(values[data_index]);
-                target_overlaps.push(grouped_overlaps[position]);
-                target_data_lengths.push(data_lengths[data_index]);
-                target_original_indices.push(original_indices[data_index]);
-            }
-            *result = aggregate_target(
-                &target_values,
-                &target_overlaps,
-                &target_data_lengths,
-                &target_original_indices,
-                target_lengths[target],
-                agg_type,
-                percentile,
-            );
-        },
-    );
-
-    Ok(PyArray1::from_vec(py, results).unbind())
-}
-
-#[pyfunction]
-fn aggregate_keep_longest_categorical<'py>(
-    py: Python<'py>,
-    n_targets: usize,
-    target_indices: PyReadonlyArray1<'py, i64>,
-    data_indices: PyReadonlyArray1<'py, i64>,
-    overlap_lengths: PyReadonlyArray1<'py, f64>,
-    codes: PyReadonlyArray1<'py, i64>,
-) -> PyResult<Py<PyArray1<i64>>> {
-    let target_indices = target_indices.as_slice()?;
-    let data_indices = data_indices.as_slice()?;
-    let overlap_lengths = overlap_lengths.as_slice()?;
-    let codes = codes.as_slice()?;
-    if target_indices.len() != data_indices.len() || target_indices.len() != overlap_lengths.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "overlap arrays must have matching lengths",
-        ));
-    }
-
-    let mut offsets = vec![0usize; n_targets + 1];
-    for &target_index in target_indices {
-        if target_index < 0 || target_index as usize >= n_targets {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "target index is out of bounds",
-            ));
-        }
-        offsets[target_index as usize + 1] += 1;
-    }
-    for target in 0..n_targets {
-        offsets[target + 1] += offsets[target];
-    }
-    let mut grouped_data_indices = vec![0usize; data_indices.len()];
-    let mut grouped_overlaps = vec![0.0; overlap_lengths.len()];
-    let mut positions = offsets[..n_targets].to_vec();
-    for (position, (&target_index, &data_index)) in
-        target_indices.iter().zip(data_indices).enumerate()
-    {
-        if data_index < 0 || data_index as usize >= codes.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "data index is out of bounds",
-            ));
-        }
-        let target = target_index as usize;
-        let output_position = positions[target];
-        grouped_data_indices[output_position] = data_index as usize;
-        grouped_overlaps[output_position] = overlap_lengths[position];
-        positions[target] += 1;
-    }
-
-    let mut results = vec![-1_i64; n_targets];
-    for_each_indexed_mut(
-        &mut results,
-        n_targets >= PARALLEL_MIN_ITEMS,
-        |target, result| {
-            let start = offsets[target];
-            let end = offsets[target + 1];
-            *result = keep_longest_code((start..end).map(|position| {
-                (
-                    codes[grouped_data_indices[position]],
-                    grouped_overlaps[position],
-                )
-            }));
-        },
-    );
-    Ok(PyArray1::from_vec(py, results).unbind())
 }
 
 /// Distinct values held in a plain list before a hash index is built.
@@ -2251,61 +1983,6 @@ fn matrix_rows(values: &[f64], n_values: usize, start: usize, end: usize) -> Vec
         .collect()
 }
 
-#[pyfunction]
-fn optimal_bisections_pq<'py>(
-    py: Python<'py>,
-    variables: PyReadonlyArray2<'py, f64>,
-    k_mask: PyReadonlyArray1<'py, u8>,
-    statistic: i64,
-    goal: i64,
-) -> PyResult<Py<PyArray1<i64>>> {
-    let variables_shape = variables.shape().to_vec();
-    let variables = variables.as_slice()?;
-    let k_mask = k_mask.as_slice()?;
-    if variables_shape.len() != 2 || variables_shape[1] < 2 || k_mask.len() != variables_shape[1] {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "invalid optimal bisection batch shapes",
-        ));
-    }
-    let n_variables = variables_shape[0];
-    let n_values = variables_shape[1];
-    let k: Vec<usize> = k_mask
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &valid)| if valid != 0 { Some(index) } else { None })
-        .collect();
-    if k.is_empty() {
-        return Ok(PyArray1::from_vec(py, Vec::new()).unbind());
-    }
-    let rows = matrix_rows(variables, n_values, 0, n_values);
-    let statistics = cumulative_statistics(&rows, statistic == 1);
-    let mut objective = Vec::with_capacity(k.len().saturating_sub(1));
-    for &index in k.iter().filter(|&&index| index > 0) {
-        let mut total = 0.0;
-        for values in &statistics {
-            total += values[index - 1];
-        }
-        objective.push(total / n_variables as f64);
-    }
-    let best = if goal == 0 {
-        objective.iter().copied().fold(f64::INFINITY, f64::min)
-    } else {
-        objective.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-    };
-    let result: Vec<i64> = objective
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &value)| {
-            if value == best {
-                Some((index + k[0]) as i64)
-            } else {
-                None
-            }
-        })
-        .collect();
-    Ok(PyArray1::from_vec(py, result).unbind())
-}
-
 /// Positions where the mean P (`q_statistic == false`) or Q statistic over
 /// all variables is smallest (or largest when `maximize`), considering only
 /// splits that leave more than the minimum length on both sides.
@@ -2670,12 +2347,8 @@ fn segment_ids_by_true_discontinuity<'py>(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(find_overlapping_intervals, m)?)?;
-    m.add_function(wrap_pyfunction!(aggregate_all_targets_numeric, m)?)?;
-    m.add_function(wrap_pyfunction!(aggregate_keep_longest_categorical, m)?)?;
     m.add_function(wrap_pyfunction!(merge_groups, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(optimal_bisections_pq, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
     m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;
     m.add_function(wrap_pyfunction!(segment_ids_by_discontinuity, m)?)?;
@@ -2686,9 +2359,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(cumulative_p, m)?)?;
     m.add_function(wrap_pyfunction!(cumulative_q, m)?)?;
-    m.add_function(wrap_pyfunction!(longest_overlap_positions, m)?)?;
     m.add_function(wrap_pyfunction!(longest_overlap_positions_grouped, m)?)?;
-    m.add_function(wrap_pyfunction!(overlay_events, m)?)?;
     m.add_function(wrap_pyfunction!(overlay_events_batch, m)?)?;
     m.add_function(wrap_pyfunction!(cross_sections_batch, m)?)?;
     Ok(())
