@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import wraps
 import inspect
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional, Set
 
 import numpy as np
 import pandas as pd
@@ -119,8 +119,47 @@ def _to_polars(value: Any, pl: Any) -> Any:
     return value
 
 
+Columns = Callable[[Dict[str, Any]], Iterable[Any]]
+
+
+def _names(columns: Optional[Columns], arguments: Dict[str, Any]) -> Set[Any]:
+    if columns is None:
+        return set()
+    return {name for name in columns(arguments) if name is not None}
+
+
+def _nan_to_null(result: Any, inputs: Iterable[Any], missing: Set[Any], computed: Set[Any], pl: Any) -> Any:
+    """Mark missing values of a Polars result null, keeping NaN that is a real value.
+
+    ``missing`` columns use NaN only to mean "no value". Any other float column
+    named like a column of a Polars input was carried over from it; when that
+    input held no NaN, every NaN in the result came from a null or from a row
+    with no source, so it becomes null too. ``computed`` columns, and inputs
+    that held NaN, are left as they are.
+    """
+    if not isinstance(result, pl.DataFrame):
+        return result
+    carried = {}
+    for frame in inputs:
+        for name in frame.columns:
+            if frame.schema[name].is_float() and name not in computed:
+                carried[name] = carried.get(name, True) and not bool(frame[name].is_nan().any())
+    columns = [
+        name
+        for name in result.columns
+        if result.schema[name].is_float() and (name in missing or carried.get(name, False))
+    ]
+    if not columns:
+        return result
+    return result.with_columns(pl.col(columns).fill_nan(None))
+
+
 def supports_pandas_and_polars(
-    function: Callable[..., Any], *, rows_of: Optional[str] = None
+    function: Callable[..., Any],
+    *,
+    rows_of: Optional[str] = None,
+    missing: Optional[Columns] = None,
+    computed: Optional[Columns] = None,
 ) -> Callable[..., Any]:
     """Allow a public pandas implementation to accept eager Polars frames.
 
@@ -128,8 +167,14 @@ def supports_pandas_and_polars(
     pandas implementation may return such a Series in another order, aligned
     by index; Polars frames have no index, so the result is put back in the
     argument's row order before conversion.
+
+    ``missing`` and ``computed`` take the bound arguments and name result
+    columns: ``missing`` ones use NaN only for "no value", and ``computed``
+    ones (such as recalculated measures) may hold NaN from arithmetic. With
+    either given, missing float values of a Polars result become null (see
+    :func:`_nan_to_null`).
     """
-    signature = inspect.signature(function) if rows_of else None
+    signature = inspect.signature(function)
 
     @wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -142,9 +187,16 @@ def supports_pandas_and_polars(
         pandas_args = [_to_pandas(value) for value in args]
         pandas_kwargs = {key: _to_pandas(value) for key, value in kwargs.items()}
         result = function(*pandas_args, **pandas_kwargs)
-        if signature is not None and rows_of is not None and isinstance(result, pd.Series):
+        if rows_of is not None and isinstance(result, pd.Series):
             frame = signature.bind(*pandas_args, **pandas_kwargs).arguments[rows_of]
             result = result.reindex(frame.index)
-        return _to_polars(result, pl)
+        result = _to_polars(result, pl)
+        if missing is None and computed is None:
+            return result
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        arguments = dict(bound.arguments)
+        inputs = [value for value in values if _is_polars_dataframe(value)]
+        return _nan_to_null(result, inputs, _names(missing, arguments), _names(computed, arguments), pl)
 
     return wrapper

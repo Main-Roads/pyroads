@@ -24,11 +24,7 @@ GOLDEN = Path(__file__).with_name("data")
 
 # Polars results whose missing values are still NaN instead of null (D9).
 NAN_FOR_MISSING = {
-    "split_rows_by_segmentation",
-    "split_rows_to_max_length",
-    "make_segments",
-    "stretch",
-    "interval_merge",
+    "interval_merge",  # summaries need the count of valid values per group
 }
 # Polars results that are wrong today, not just differently encoded.
 KNOWN_WRONG = {
