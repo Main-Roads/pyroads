@@ -34,8 +34,6 @@ NAN_FOR_MISSING = {
 }
 # Polars results that are wrong today, not just differently encoded.
 KNOWN_WRONG = {
-    "segment_ids_slk": "ids come back in sorted order, not input row order",
-    "segment_ids_true": "ids come back in sorted order, not input row order",
     "split_rows_to_max_length": "text columns with missing values fail to convert back to Polars",
 }
 
