@@ -48,7 +48,6 @@ def test_verbose_false_suppresses_output():
             merge.Action("pavement_type", merge.Aggregation.KeepLongest()),
         ],
         from_to=("slk_from", "slk_to"),
-        legacy=False,
         verbose=False,
     )
 
@@ -106,7 +105,6 @@ def test_verbose_true_shows_output():
             merge.Action("pavement_type", merge.Aggregation.KeepLongest()),
         ],
         from_to=("slk_from", "slk_to"),
-        legacy=False,
         verbose=True,
     )
 
@@ -123,8 +121,9 @@ def test_verbose_true_shows_output():
     assert "pavement_type" in result.columns
 
 
-def test_legacy_true_is_rejected():
-    """The legacy implementation was removed; asking for it fails clearly."""
+@pytest.mark.parametrize("legacy", [True, False])
+def test_legacy_is_deprecated_and_uses_the_native_merge(legacy):
+    """`legacy` still works for old callers, warns, and gives the native result."""
 
     segmentation = pd.DataFrame(
         columns=["road_no", "carriageway", "slk_from", "slk_to"],
@@ -139,15 +138,17 @@ def test_legacy_true_is_rejected():
             ["H001", "L", 10, 20, 4.00],
         ],
     )
+    arguments = dict(
+        target=segmentation,
+        data=pavement_data,
+        join_left=["road_no", "carriageway"],
+        column_actions=[
+            merge.Action("pavement_width", merge.Aggregation.LengthWeightedAverage()),
+        ],
+        from_to=("slk_from", "slk_to"),
+    )
 
-    with pytest.raises(ValueError, match="legacy"):
-        merge.on_slk_intervals(
-            target=segmentation,
-            data=pavement_data,
-            join_left=["road_no", "carriageway"],
-            column_actions=[
-                merge.Action("pavement_width", merge.Aggregation.LengthWeightedAverage()),
-            ],
-            from_to=("slk_from", "slk_to"),
-            legacy=True,
-        )
+    with pytest.warns(DeprecationWarning, match="legacy"):
+        result = merge.on_slk_intervals(**arguments, legacy=legacy)
+
+    pd.testing.assert_frame_equal(result, merge.on_slk_intervals(**arguments))
