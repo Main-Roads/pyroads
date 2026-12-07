@@ -24,8 +24,6 @@ GOLDEN = Path(__file__).with_name("data")
 
 # Polars results whose missing values are still NaN instead of null (D9).
 NAN_FOR_MISSING = {
-    "merge_numeric_range",
-    "merge_labels_range",
     "split_rows_by_segmentation",
     "split_rows_to_max_length",
     "make_segments",

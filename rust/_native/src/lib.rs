@@ -20,8 +20,13 @@ const AGG_INDEX_OF_MAX: i64 = 10;
 const AGG_INDEX_OF_MIN: i64 = 11;
 const AGG_MIN: i64 = 12;
 const AGG_MAX: i64 = 13;
-const AGG_KEEP_LONGEST_SEGMENT: i64 = 1;
 const AGG_KEEP_LONGEST: i64 = 2;
+
+/// The result of an aggregation with nothing to aggregate. It is a NaN, so
+/// pandas sees a missing value, but its payload (1954, as in R's `NA_real_`)
+/// tells it apart from a NaN that arithmetic produced, so Polars results can
+/// mark it null.
+const MISSING: f64 = f64::from_bits(0x7FF8_0000_0000_07A2);
 
 // Below these sizes, waking the Rayon pool costs more than the work itself.
 const PARALLEL_MIN_ITEMS: usize = 4_096;
@@ -70,7 +75,7 @@ fn weighted_percentile_with(
             .map(|(&value, &weight)| (value, weight)),
     );
     if pairs.is_empty() {
-        return f64::NAN;
+        return MISSING;
     }
     if pairs.len() == 1 {
         return pairs[0].0;
@@ -123,7 +128,7 @@ fn aggregate_target(
         AGG_AVERAGE => {
             let count = values.iter().filter(|value| !value.is_nan()).count();
             if count == 0 {
-                f64::NAN
+                MISSING
             } else {
                 values.iter().filter(|value| !value.is_nan()).sum::<f64>() / count as f64
             }
@@ -139,11 +144,7 @@ fn aggregate_target(
                     }
                 },
             );
-            if weight == 0.0 {
-                f64::NAN
-            } else {
-                sum / weight
-            }
+            if weight == 0.0 { MISSING } else { sum / weight }
         }
         AGG_LENGTH_WEIGHTED_PERCENTILE => weighted_percentile(values, overlaps, percentile),
         AGG_FIRST => values
@@ -152,7 +153,7 @@ fn aggregate_target(
             .filter(|(value, _)| !value.is_nan())
             .min_by_key(|(_, index)| *index)
             .map(|(value, _)| *value)
-            .unwrap_or(f64::NAN),
+            .unwrap_or(MISSING),
         AGG_SUM => {
             let mut sum = 0.0;
             let mut found = false;
@@ -162,7 +163,7 @@ fn aggregate_target(
                     found = true;
                 }
             }
-            if found { sum } else { f64::NAN }
+            if found { sum } else { MISSING }
         }
         AGG_SUM_PROPORTION_OF_DATA => {
             let mut sum = 0.0;
@@ -173,11 +174,11 @@ fn aggregate_target(
                     found = true;
                 }
             }
-            if found { sum } else { f64::NAN }
+            if found { sum } else { MISSING }
         }
         AGG_SUM_PROPORTION_OF_TARGET => {
             if target_length <= 0.0 {
-                return f64::NAN;
+                return MISSING;
             }
             let mut sum = 0.0;
             let mut found = false;
@@ -187,7 +188,7 @@ fn aggregate_target(
                     found = true;
                 }
             }
-            if found { sum / target_length } else { f64::NAN }
+            if found { sum / target_length } else { MISSING }
         }
         AGG_MAX | AGG_INDEX_OF_MAX => {
             let mut best_value = f64::NEG_INFINITY;
@@ -199,7 +200,7 @@ fn aggregate_target(
                 }
             }
             if best_index < 0 {
-                f64::NAN
+                MISSING
             } else if agg_type == AGG_MAX {
                 best_value
             } else {
@@ -216,23 +217,12 @@ fn aggregate_target(
                 }
             }
             if best_index < 0 {
-                f64::NAN
+                MISSING
             } else if agg_type == AGG_MIN {
                 best_value
             } else {
                 best_index as f64
             }
-        }
-        AGG_KEEP_LONGEST_SEGMENT => {
-            let mut best_overlap = -1.0;
-            let mut best_value = f64::NAN;
-            for (&value, &overlap) in values.iter().zip(overlaps) {
-                if !value.is_nan() && overlap > best_overlap {
-                    best_overlap = overlap;
-                    best_value = value;
-                }
-            }
-            best_value
         }
         AGG_KEEP_LONGEST => {
             let mut totals = OverlapTotals::new();
@@ -242,9 +232,9 @@ fn aggregate_target(
                     totals.add((value + 0.0).to_bits(), value, overlap, order);
                 }
             }
-            totals.best().unwrap_or(f64::NAN)
+            totals.best().unwrap_or(MISSING)
         }
-        _ => f64::NAN,
+        _ => MISSING,
     }
 }
 
@@ -1253,7 +1243,7 @@ impl GroupedMerge<'_> {
     fn run_with(&self, parallel: bool) -> (Vec<f64>, Vec<i64>) {
         let n_targets = self.target_starts.len();
         let n_numeric = self.agg_types.len();
-        let mut numeric = vec![f64::NAN; n_targets * n_numeric];
+        let mut numeric = vec![MISSING; n_targets * n_numeric];
         let n_categorical = self.category_columns.len();
         let mut categorical = vec![-1_i64; n_targets * n_categorical];
         let numeric_chunks = split_by_offsets(&mut numeric, self.target_offsets, n_numeric);
@@ -1559,7 +1549,7 @@ fn merge_groups<'py>(
                 agg_types.len(),
                 target_order,
                 target_ids.len(),
-                f64::NAN,
+                MISSING,
             ),
             scatter_rows(
                 &categorical_rows,
