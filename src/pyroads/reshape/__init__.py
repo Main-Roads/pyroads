@@ -7,6 +7,14 @@ from .._dataframe import supports_pandas_and_polars
 
 get_segments = supports_pandas_and_polars(get_segments)
 interval_merge = supports_pandas_and_polars(interval_merge)
-make_segments = supports_pandas_and_polars(make_segments)
-stretch = supports_pandas_and_polars(stretch)
+_MEASURES = ("start", "end", "start_true", "end_true")
+make_segments = supports_pandas_and_polars(
+	make_segments, computed=lambda arguments: [*(arguments[name] for name in _MEASURES), "Length"]
+)
+stretch = supports_pandas_and_polars(
+	stretch,
+	computed=lambda arguments: [
+		*(arguments[name] for name in _MEASURES), "SLK", "true_SLK", "START_SLK", "END_SLK", "START_TRUE", "END_TRUE"
+	],
+)
 as_metres = supports_pandas_and_polars(as_metres)
