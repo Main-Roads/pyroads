@@ -77,8 +77,9 @@ pip install git+https://github.com/Main-Roads/pyroads.git@v0.9.1
 pip install git+https://github.com/Main-Roads/pyroads.git@main
 ```
 
-The build frontend installs Maturin automatically. If the Rust extension cannot
-be imported at runtime, pyroads uses its Numba/Python fallback implementations.
+The build frontend installs Maturin automatically. pyroads always runs its
+Rust kernels: if the extension cannot be imported, `import pyroads` fails with
+an installation hint.
 
 For development from a checkout:
 
@@ -86,9 +87,6 @@ For development from a checkout:
 uv sync
 uv run pytest
 ```
-
-Numba is a required dependency. It provides the fallback kernels used when the
-Rust extension is unavailable, and is imported only when one of them runs.
 
 ## Public API
 
@@ -150,13 +148,12 @@ result = on_slk_intervals(
 )
 ```
 
-`on_slk_intervals()` uses the optimized implementation by default. The
-compatibility flag remains available: pass `legacy=True` to use the legacy
-implementation, or `legacy=False` explicitly to select the optimized path.
-The optional `polars` extra provides a Polars-native backend; pass Polars
-DataFrames for both `target` and `data` to use it. Both backends merge every
-join group in a single native call and return identical results. Rows whose
-join key contains a missing value are not matched and receive empty results.
+`on_slk_intervals()` accepts pandas DataFrames, or Polars DataFrames for both
+`target` and `data` (with the optional `polars` extra), and returns the same
+type. Both merge every join group in a single native call and return
+identical results. Rows whose join key contains a missing value are not
+matched and receive empty results. The `legacy` argument is accepted only as
+`legacy=False`; the legacy implementation was removed in 0.10.
 
 #### Threads
 
@@ -169,8 +166,8 @@ independent pools may be active, each sized to all logical CPUs by default:
 | `POLARS_MAX_THREADS` | Polars' own query engine |
 
 Set both before importing `pyroads` or `polars`; each pool reads its variable
-only once, when it is created. `on_slk_intervals_polars(..., n_jobs=4)` runs a
-single merge on a dedicated pool of that size instead.
+only once, when it is created. `on_slk_intervals(..., n_jobs=4)` runs a single
+merge on a dedicated pool of that size instead.
 
 ### Fetching Main Roads WA data
 

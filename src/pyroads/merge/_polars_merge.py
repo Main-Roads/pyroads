@@ -1,11 +1,8 @@
-"""Polars-backed interval merge implementation.
+"""Interval merge for Polars frames.
 
 Validation and dataframe glue are Polars-native. Group ids are computed in
 Polars, and the merge itself runs through the same grouped native kernel as
-the pandas backend (see :mod:`._grouped`), so both backends return identical
-results. The kernel releases the GIL and parallelises across groups with Rayon.
-
-Requires: polars, numba (numba is already a core dependency of the package).
+the pandas path (see :mod:`._grouped`), so both return identical results.
 """
 
 from __future__ import annotations
@@ -23,20 +20,15 @@ from .exceptions import (
     OutputCollisionError,
     ZeroLengthSegmentError,
 )
-from ._numba_merge import AGG_KEEP_LONGEST, NUMBA_AVAILABLE, _get_agg_type_code
+from ._codes import AGG_KEEP_LONGEST, agg_type_code
 
 if TYPE_CHECKING:
     import polars as pl
-
-    POLARS_AVAILABLE = True
 else:
     try:
         import polars as pl
-
-        POLARS_AVAILABLE = True
     except ImportError:  # pragma: no cover - optional dependency
         pl = None
-        POLARS_AVAILABLE = False
 
 
 _NUMERIC_ONLY_AGGREGATIONS = frozenset(
@@ -53,11 +45,6 @@ _NUMERIC_ONLY_AGGREGATIONS = frozenset(
         "Max",
     }
 )
-
-
-def is_polars_available() -> bool:
-    """Check if Polars is available for the Polars-native merge backend."""
-    return POLARS_AVAILABLE
 
 
 def _is_numeric_dtype(dtype: Any) -> bool:
@@ -84,13 +71,13 @@ def _is_numeric_dtype(dtype: Any) -> bool:
 def _ensure_polars_dataframe(name: str, frame: object) -> pl.DataFrame:
     if pl is None:
         raise ImportError(
-            "polars is required for on_slk_intervals_polars. "
+            "polars is required to merge Polars DataFrames. "
             "Install with: pip install pyroads[polars]"
         )
     if isinstance(frame, pl.LazyFrame):
         raise InvalidDataFrameError(
             f"`{name}` parameter is a `polars.LazyFrame`. Please call `.collect()` "
-            "before passing it to on_slk_intervals_polars()."
+            "before passing it to on_slk_intervals()."
         )
     if not isinstance(frame, pl.DataFrame):
         raise InvalidDataFrameError(
@@ -186,7 +173,7 @@ def _validate_polars_inputs(
     return target_df, data_df
 
 
-def on_slk_intervals_polars(
+def merge_polars(
     target: pl.DataFrame,
     data: pl.DataFrame,
     join_left: List[str],
@@ -195,37 +182,7 @@ def on_slk_intervals_polars(
     verbose: bool = False,
     n_jobs: Optional[int] = None,
 ) -> pl.DataFrame:
-    """Merge and aggregate interval data from Polars DataFrames.
-
-    This is a drop-in Polars equivalent of :func:`on_slk_intervals_numba` and
-    returns identical results. All join groups are merged in one native call
-    that releases the GIL and runs groups in parallel.
-
-    Args:
-        target: Polars DataFrame containing the segments to populate.
-        data: Polars DataFrame providing the measurements to aggregate.
-        join_left: Ordered list of column names defining grouping keys. Rows
-            with a missing key are not matched, as in the pandas backend.
-        column_actions: Sequence of :class:`Action` instances describing
-            aggregations.
-        from_to: Tuple of (start column, end column) names describing each
-            interval (half-open, start inclusive, end exclusive).
-        verbose: If True, prints diagnostic timing information.
-        n_jobs: Number of native worker threads. Defaults to the global Rayon
-            pool, sized by ``RAYON_NUM_THREADS`` or the number of CPUs.
-
-    Returns:
-        A new Polars DataFrame with the same rows as ``target`` plus one
-        column per entry in ``column_actions``.
-    """
-    if not NUMBA_AVAILABLE:
-        raise ImportError(
-            "Numba is required for on_slk_intervals_polars. "
-            "Install with: pip install pyroads"
-        )
-    if n_jobs is not None and n_jobs < 1:
-        raise ValueError("`n_jobs` must be a positive integer.")
-
+    """Merge ``data`` onto ``target`` for Polars inputs; see :func:`pyroads.merge.on_slk_intervals`."""
     from . import _grouped
 
     start_time = time.perf_counter()
@@ -263,7 +220,7 @@ def on_slk_intervals_polars(
         column_name: _grouped.polars_factorize(data_df[column_name])
         for column_name in dict.fromkeys(action.column_name for action in categorical_actions)
     }
-    agg_codes = [_get_agg_type_code(action.aggregation) for action in numeric_actions]
+    agg_codes = [agg_type_code(action.aggregation) for action in numeric_actions]
     numeric_results, categorical_results = _grouped.merge_groups(
         target_ids,
         target_df[slk_from].to_numpy().astype(np.float64, copy=False),
@@ -293,18 +250,17 @@ def on_slk_intervals_polars(
     if verbose:
         print(f"[pyroads.merge] Polars merge completed in {elapsed:.2f}s")
 
-    try:
-        from . import merge as merge_module
+    from .merge import _emit_performance_event
 
-        if hasattr(merge_module, "_emit_performance_event"):
-            merge_module._emit_performance_event(
-                "on_slk_intervals_polars",
-                duration=elapsed,
-                groups=float(total_groups),
-                actions=float(len(column_actions)),
-                rows=float(target_df.height),
-            )
+    try:
+        _emit_performance_event(
+            "on_slk_intervals",
+            duration=elapsed,
+            groups=float(total_groups),
+            actions=float(len(column_actions)),
+            rows=float(target_df.height),
+        )
     except Exception:
-        pass  # Performance logging is optional
+        pass  # A failing performance callback must not fail the merge.
 
     return result

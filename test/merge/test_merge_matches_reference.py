@@ -1,28 +1,12 @@
-"""
-Tests for the Numba-accelerated sparse interval merge implementation.
-
-These tests verify that on_slk_intervals_numba produces identical results
-to on_slk_intervals_optimized while using significantly less memory.
-"""
+"""The native merge gives the same results as the reference pandas implementation."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from pyroads.merge import (
-    Action,
-    Aggregation,
-    is_numba_available,
-    on_slk_intervals_numba,
-    on_slk_intervals_optimized,
-)
+from pyroads.merge import Action, Aggregation, on_slk_intervals
 
-
-# Skip all tests if numba is not installed
-pytestmark = pytest.mark.skipif(
-    not is_numba_available(),
-    reason="Numba not installed - install with: pip install numba>=0.57",
-)
+from ._reference import on_slk_intervals_reference
 
 
 def make_test_data(
@@ -71,8 +55,8 @@ def make_test_data(
     return target, data
 
 
-class TestNumbaVsOptimized:
-    """Compare Numba implementation against optimized implementation."""
+class TestNativeVsReference:
+    """Compare the native merge with the reference implementation."""
 
     def test_length_weighted_average(self):
         """LengthWeightedAverage should match between implementations."""
@@ -82,16 +66,16 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.LengthWeightedAverage(), "value_lwa"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_lwa"].astype(float),
-            result_numba["value_lwa"].astype(float),
+            result_reference["value_lwa"].astype(float),
+            result_native["value_lwa"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -104,16 +88,16 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.Sum(), "value_sum"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_sum"].astype(float),
-            result_numba["value_sum"].astype(float),
+            result_reference["value_sum"].astype(float),
+            result_native["value_sum"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -127,22 +111,22 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.Min(), "value_min"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_max"].astype(float),
-            result_numba["value_max"].astype(float),
+            result_reference["value_max"].astype(float),
+            result_native["value_max"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
         pd.testing.assert_series_equal(
-            result_opt["value_min"].astype(float),
-            result_numba["value_min"].astype(float),
+            result_reference["value_min"].astype(float),
+            result_native["value_min"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -155,16 +139,16 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.Average(), "value_avg"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_avg"].astype(float),
-            result_numba["value_avg"].astype(float),
+            result_reference["value_avg"].astype(float),
+            result_native["value_avg"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -177,16 +161,16 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.First(), "value_first"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_first"].astype(float),
-            result_numba["value_first"].astype(float),
+            result_reference["value_first"].astype(float),
+            result_native["value_first"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -199,16 +183,16 @@ class TestNumbaVsOptimized:
             Action("value", Aggregation.SumProportionOfData(), "value_spd"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_spd"].astype(float),
-            result_numba["value_spd"].astype(float),
+            result_reference["value_spd"].astype(float),
+            result_native["value_spd"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -221,16 +205,16 @@ class TestNumbaVsOptimized:
             Action("load", Aggregation.SumProportionOfTarget(), "load_spt"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["load_spt"].astype(float),
-            result_numba["load_spt"].astype(float),
+            result_reference["load_spt"].astype(float),
+            result_native["load_spt"].astype(float),
             check_names=False,
             rtol=1e-10,
         )
@@ -252,22 +236,22 @@ class TestNumbaVsOptimized:
             ),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         pd.testing.assert_series_equal(
-            result_opt["value_p50"].astype(float),
-            result_numba["value_p50"].astype(float),
+            result_reference["value_p50"].astype(float),
+            result_native["value_p50"].astype(float),
             check_names=False,
             rtol=1e-6,  # Slightly looser tolerance for percentile
         )
         pd.testing.assert_series_equal(
-            result_opt["value_p90"].astype(float),
-            result_numba["value_p90"].astype(float),
+            result_reference["value_p90"].astype(float),
+            result_native["value_p90"].astype(float),
             check_names=False,
             rtol=1e-6,
         )
@@ -283,17 +267,17 @@ class TestNumbaVsOptimized:
             Action("load", Aggregation.SumProportionOfTarget(), "load_spt"),
         ]
 
-        result_opt = on_slk_intervals_optimized(
+        result_reference = on_slk_intervals_reference(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         for action in actions:
             pd.testing.assert_series_equal(
-                result_opt[action.rename].astype(float),
-                result_numba[action.rename].astype(float),
+                result_reference[action.rename].astype(float),
+                result_native[action.rename].astype(float),
                 check_names=False,
                 rtol=1e-10,
             )
@@ -318,17 +302,17 @@ class TestNumbaVsOptimized:
 
         actions = [Action("value", Aggregation.Sum(), "value_sum")]
 
-        result_numba = on_slk_intervals_numba(
+        result_native = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
         # R001 rows should have values, R002 should be NaN
-        assert not pd.isna(result_numba.iloc[0]["value_sum"])
-        assert not pd.isna(result_numba.iloc[1]["value_sum"])
-        assert pd.isna(result_numba.iloc[2]["value_sum"])
+        assert not pd.isna(result_native.iloc[0]["value_sum"])
+        assert not pd.isna(result_native.iloc[1]["value_sum"])
+        assert pd.isna(result_native.iloc[2]["value_sum"])
 
 
-class TestNumbaSparseOverlap:
+class TestSparseOverlap:
     """Test the sparse overlap computation specifically."""
 
     def test_no_overlaps(self):
@@ -343,7 +327,7 @@ class TestNumbaSparseOverlap:
         )
 
         actions = [Action("value", Aggregation.Sum(), "value_sum")]
-        result = on_slk_intervals_numba(
+        result = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
@@ -362,7 +346,7 @@ class TestNumbaSparseOverlap:
         )
 
         actions = [Action("value", Aggregation.SumProportionOfData(), "value_spd")]
-        result = on_slk_intervals_numba(
+        result = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 
@@ -371,7 +355,7 @@ class TestNumbaSparseOverlap:
         assert np.isclose(result.iloc[0]["value_spd"], 50.0)
 
 
-class TestNumbaPerformance:
+class TestLargeInputs:
     """Basic performance sanity checks."""
 
     @pytest.mark.slow
@@ -391,7 +375,7 @@ class TestNumbaPerformance:
         ]
 
         # This should complete without OOM
-        result = on_slk_intervals_numba(
+        result = on_slk_intervals(
             target, data, ["road"], actions, ("slk_from", "slk_to")
         )
 

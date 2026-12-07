@@ -1,9 +1,9 @@
 """Backend-agnostic grouped interval merge.
 
 Both the pandas and Polars entry points reduce their inputs to flat NumPy
-arrays plus a shared integer group id per row. Rows are stably sorted by group
-id so every group occupies a contiguous slice, and all groups are then merged
-in a single native call that releases the GIL and parallelises across groups.
+arrays plus a shared integer group id per row. All groups are then merged in a
+single native call that groups the rows, releases the GIL and parallelises
+across groups.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any, List, Sequence, Tuple, cast
 import numpy as np
 import pandas as pd
 
-from . import _numba_merge as kernels
+from pyroads._backend import native
 
 
 def pandas_group_ids(
@@ -148,29 +148,6 @@ def decode(codes: np.ndarray, uniques: np.ndarray) -> np.ndarray:
     return result
 
 
-def _sort_by_group(ids: np.ndarray, n_groups: int) -> Tuple[Any, np.ndarray]:
-    """Return the stable order of rows with a group (``None`` if already in order) and group offsets."""
-    offsets = np.zeros(n_groups + 1, dtype=np.int64)
-    if len(ids) == 0 or (ids[0] >= 0 and bool(np.all(ids[1:] >= ids[:-1]))):
-        np.cumsum(np.bincount(ids, minlength=n_groups), out=offsets[1:])
-        return None, offsets
-    order = np.argsort(ids, kind="stable")
-    order = order[np.searchsorted(ids[order], 0) :]
-    np.cumsum(np.bincount(ids[order], minlength=n_groups), out=offsets[1:])
-    return order, offsets
-
-
-def _take(values: np.ndarray, order: Any) -> np.ndarray:
-    return values if order is None else values[order]
-
-
-def _stack(columns: Sequence[np.ndarray], order: Any, rows: int, dtype: Any) -> np.ndarray:
-    stacked = np.empty((len(columns), rows), dtype=dtype)
-    for position, column in enumerate(columns):
-        stacked[position] = _take(column, order)
-    return stacked
-
-
 def merge_groups(
     target_ids: np.ndarray,
     target_starts: np.ndarray,
@@ -191,122 +168,30 @@ def merge_groups(
     ``(n_categorical, n_target)`` int64 array of category codes (-1 if none).
     """
     n_target = len(target_ids)
-
-    def missing() -> Tuple[np.ndarray, np.ndarray]:
+    n_groups = int(max(target_ids.max(initial=-1), data_ids.max(initial=-1))) + 1
+    if n_groups == 0:
         return (
             np.full((len(numeric_values), n_target), np.nan, dtype=np.float64),
             np.full((len(category_codes), n_target), -1, dtype=np.int64),
         )
 
-    n_groups = int(max(target_ids.max(initial=-1), data_ids.max(initial=-1))) + 1
-    if n_groups == 0:
-        return missing()
-
-    agg_type_array = np.asarray(agg_types, dtype=np.int64)
-    percentile_array = np.asarray(percentiles, dtype=np.float64)
-    native_merge = getattr(kernels._rust_native, "merge_groups", None)
-    if native_merge is not None:
-        # The native kernel groups, gathers and scatters back to target order itself.
-        numeric, categorical = native_merge(
-            np.ascontiguousarray(target_ids, dtype=np.int64),
-            np.ascontiguousarray(target_starts, dtype=np.float64),
-            np.ascontiguousarray(target_ends, dtype=np.float64),
-            np.ascontiguousarray(data_ids, dtype=np.int64),
-            np.ascontiguousarray(data_starts, dtype=np.float64),
-            np.ascontiguousarray(data_ends, dtype=np.float64),
-            np.ascontiguousarray(original_indices, dtype=np.int64),
-            [np.ascontiguousarray(values, dtype=np.float64) for values in numeric_values],
-            agg_type_array,
-            percentile_array,
-            [np.ascontiguousarray(codes, dtype=np.int64) for codes in category_codes],
-            n_groups,
-            n_threads,
-        )
-        return (
-            np.asarray(numeric).reshape(len(numeric_values), n_target),
-            np.asarray(categorical).reshape(len(category_codes), n_target),
-        )
-
-    target_order, target_offsets = _sort_by_group(target_ids, n_groups)
-    data_order, data_offsets = _sort_by_group(data_ids, n_groups)
-    n_sorted_data = int(data_offsets[-1])
-    sorted_target_starts = np.ascontiguousarray(_take(target_starts, target_order), dtype=np.float64)
-    sorted_target_ends = np.ascontiguousarray(_take(target_ends, target_order), dtype=np.float64)
-    sorted_data_starts = np.ascontiguousarray(_take(data_starts, data_order), dtype=np.float64)
-    sorted_data_ends = np.ascontiguousarray(_take(data_ends, data_order), dtype=np.float64)
-    sorted_original = np.ascontiguousarray(_take(original_indices, data_order), dtype=np.int64)
-    numeric_matrix = _stack(numeric_values, data_order, n_sorted_data, np.float64)
-    category_matrix = _stack(category_codes, data_order, n_sorted_data, np.int64)
-    numeric_rows, categorical_rows = _merge_groups_python(
-        sorted_target_starts,
-        sorted_target_ends,
-        target_offsets,
-        sorted_data_starts,
-        sorted_data_ends,
-        data_offsets,
-        sorted_original,
-        numeric_matrix,
-        agg_type_array,
-        percentile_array,
-        category_matrix,
+    # The native kernel groups, gathers and scatters back to target order itself.
+    numeric, categorical = native.merge_groups(
+        np.ascontiguousarray(target_ids, dtype=np.int64),
+        np.ascontiguousarray(target_starts, dtype=np.float64),
+        np.ascontiguousarray(target_ends, dtype=np.float64),
+        np.ascontiguousarray(data_ids, dtype=np.int64),
+        np.ascontiguousarray(data_starts, dtype=np.float64),
+        np.ascontiguousarray(data_ends, dtype=np.float64),
+        np.ascontiguousarray(original_indices, dtype=np.int64),
+        [np.ascontiguousarray(values, dtype=np.float64) for values in numeric_values],
+        np.asarray(agg_types, dtype=np.int64),
+        np.asarray(percentiles, dtype=np.float64),
+        [np.ascontiguousarray(codes, dtype=np.int64) for codes in category_codes],
+        n_groups,
+        n_threads,
     )
-    if target_order is None:
-        return np.ascontiguousarray(numeric_rows), np.ascontiguousarray(categorical_rows)
-    numeric_out, categorical_out = missing()
-    numeric_out[:, target_order] = numeric_rows
-    categorical_out[:, target_order] = categorical_rows
-    return numeric_out, categorical_out
-
-
-def _merge_groups_python(
-    target_starts: np.ndarray,
-    target_ends: np.ndarray,
-    target_offsets: np.ndarray,
-    data_starts: np.ndarray,
-    data_ends: np.ndarray,
-    data_offsets: np.ndarray,
-    original_indices: np.ndarray,
-    numeric_matrix: np.ndarray,
-    agg_types: np.ndarray,
-    percentiles: np.ndarray,
-    category_matrix: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-group fallback used when the native ``merge_groups`` kernel is unavailable."""
-    numeric_rows = np.full((len(numeric_matrix), len(target_starts)), np.nan, dtype=np.float64)
-    categorical_rows = np.full((len(category_matrix), len(target_starts)), -1, dtype=np.int64)
-    data_lengths = data_ends - data_starts
-    target_lengths = target_ends - target_starts
-    for group in range(len(target_offsets) - 1):
-        target_first, target_last = int(target_offsets[group]), int(target_offsets[group + 1])
-        data_first, data_last = int(data_offsets[group]), int(data_offsets[group + 1])
-        if target_first == target_last or data_first == data_last:
-            continue
-        targets = slice(target_first, target_last)
-        rows = slice(data_first, data_last)
-        tgt_idx, data_idx, overlap_lens = kernels._find_overlapping_intervals_sorted(
-            target_starts[targets], target_ends[targets], data_starts[rows], data_ends[rows]
-        )
-        if len(tgt_idx) == 0:
-            continue
-        n_targets = target_last - target_first
-        for action, values in enumerate(numeric_matrix):
-            numeric_rows[action, targets] = kernels._aggregate_all_targets_numeric(
-                n_targets,
-                tgt_idx,
-                data_idx,
-                overlap_lens,
-                values[rows],
-                data_lengths[rows],
-                original_indices[rows],
-                target_lengths[targets],
-                int(agg_types[action]),
-                float(percentiles[action]),
-            )
-        for action, codes in enumerate(category_matrix):
-            group_codes = codes[rows].astype(object)
-            group_codes[codes[rows] < 0] = None
-            best = kernels._aggregate_keep_longest_categorical(
-                n_targets, tgt_idx, data_idx, overlap_lens, group_codes
-            )
-            categorical_rows[action, targets] = [-1 if code is None else code for code in best]
-    return numeric_rows, categorical_rows
+    return (
+        np.asarray(numeric).reshape(len(numeric_values), n_target),
+        np.asarray(categorical).reshape(len(category_codes), n_target),
+    )

@@ -24,31 +24,9 @@ def percentile_frames():
     ("percentile", "expected"),
     [(0.0, 10.0), (1.0, 20.0)],
 )
-def test_percentile_min_max_legacy(percentile, expected, percentile_frames):
+def test_percentile_min_max(percentile, expected, percentile_frames):
     target, data = percentile_frames
     result = merge.on_slk_intervals(
-        target=target,
-        data=data,
-        join_left=["road"],
-        column_actions=[
-            merge.Action(
-                "value",
-                rename=f"pct_{int(percentile * 100)}",
-                aggregation=merge.Aggregation.LengthWeightedPercentile(percentile),
-            )
-        ],
-        from_to=("slk_from", "slk_to"),
-    )
-    assert result.iloc[0, -1] == pytest.approx(expected)
-
-
-@pytest.mark.parametrize(
-    ("percentile", "expected"),
-    [(0.0, 10.0), (1.0, 20.0)],
-)
-def test_percentile_min_max_optimized(percentile, expected, percentile_frames):
-    target, data = percentile_frames
-    result = merge.on_slk_intervals_optimized(
         target=target,
         data=data,
         join_left=["road"],
@@ -78,19 +56,11 @@ def test_percentile_empty_overlap_returns_nan():
         rename="pct_50",
         aggregation=merge.Aggregation.LengthWeightedPercentile(0.5),
     )
-    legacy = merge.on_slk_intervals(
+    result = merge.on_slk_intervals(
         target=target,
         data=data,
         join_left=["road"],
         column_actions=[action],
         from_to=("slk_from", "slk_to"),
     )
-    optimized = merge.on_slk_intervals_optimized(
-        target=target,
-        data=data,
-        join_left=["road"],
-        column_actions=[action],
-        from_to=("slk_from", "slk_to"),
-    )
-    assert pd.isna(legacy.loc[0, "pct_50"])
-    assert pd.isna(optimized.loc[0, "pct_50"])
+    assert pd.isna(result.loc[0, "pct_50"])
