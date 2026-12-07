@@ -20,7 +20,7 @@ from .exceptions import (
     OutputCollisionError,
     ZeroLengthSegmentError,
 )
-from ._codes import AGG_KEEP_LONGEST, agg_type_code
+from ._codes import AGG_KEEP_LONGEST, agg_type_code, missing_mask
 
 if TYPE_CHECKING:
     import polars as pl
@@ -173,6 +173,16 @@ def _validate_polars_inputs(
     return target_df, data_df
 
 
+def _float_column(name: str, values: np.ndarray) -> "pl.Series":
+    """A Float64 column where results with nothing to aggregate are null."""
+    import pyarrow as pa
+
+    mask = missing_mask(values)
+    if not mask.any():
+        return pl.Series(name, values, dtype=pl.Float64)
+    return pl.Series(name, pa.array(values, mask=mask, type=pa.float64()))
+
+
 def merge_polars(
     target: pl.DataFrame,
     data: pl.DataFrame,
@@ -238,7 +248,7 @@ def merge_polars(
 
     output_columns: Dict[str, pl.Series] = {}
     for action, values in zip(numeric_actions, numeric_results):
-        output_columns[action.rename] = pl.Series(action.rename, values, dtype=pl.Float64)
+        output_columns[action.rename] = _float_column(action.rename, values)
     for action, codes in zip(categorical_actions, categorical_results):
         values = _grouped.decode(codes, factorized[action.column_name][1])
         output_columns[action.rename] = pl.Series(action.rename, values.tolist())

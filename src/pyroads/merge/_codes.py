@@ -7,6 +7,12 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+# The native kernels mark "nothing to aggregate" with this NaN (payload 1954,
+# as in R's NA_real_), so it can become null for Polars while a NaN produced
+# by arithmetic stays NaN. pandas sees an ordinary NaN either way.
+MISSING_BITS = 0x7FF8_0000_0000_07A2
+MISSING = float(np.array([MISSING_BITS], dtype=np.uint64).view(np.float64)[0])
+
 AGG_KEEP_LONGEST = 2
 AGG_AVERAGE = 3
 AGG_LENGTH_WEIGHTED_AVERAGE = 4
@@ -19,6 +25,12 @@ AGG_INDEX_OF_MAX = 10
 AGG_INDEX_OF_MIN = 11
 AGG_MIN = 12
 AGG_MAX = 13
+
+
+def missing_mask(values: np.ndarray) -> np.ndarray:
+    """True where a float64 result from the native merge is the missing marker."""
+    values = np.ascontiguousarray(values, dtype=np.float64)
+    return values.view(np.uint64) == MISSING_BITS
 
 
 def agg_type_code(aggregation: Any) -> Tuple[int, float]:

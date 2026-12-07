@@ -15,6 +15,8 @@ import pandas as pd
 
 from pyroads._backend import native
 
+from ._codes import MISSING
+
 
 def pandas_group_ids(
     target: pd.DataFrame, data: pd.DataFrame, join_left: List[str]
@@ -171,7 +173,7 @@ def merge_groups(
     n_groups = int(max(target_ids.max(initial=-1), data_ids.max(initial=-1))) + 1
     if n_groups == 0:
         return (
-            np.full((len(numeric_values), n_target), np.nan, dtype=np.float64),
+            np.full((len(numeric_values), n_target), MISSING, dtype=np.float64),
             np.full((len(category_codes), n_target), -1, dtype=np.int64),
         )
 
