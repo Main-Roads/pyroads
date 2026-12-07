@@ -5,12 +5,8 @@ from typing import Any, List, Tuple
 import pandas
 import numpy as np
 
-from pyroads._backend import announce_fallback
+from pyroads._backend import native
 
-try:
-    import pyroads._native as _rust_native
-except ImportError:
-    _rust_native = None
 CATEGORY_COLUMN_NAME = "seg.ctg"
 
 
@@ -63,13 +59,9 @@ class _SortedRows:
             (previous_key == next_key) & (measure_values[:-1] > measure_values[1:])
         )
         if out_of_order.any():
-            if _rust_native is not None:
-                self.order = np.asarray(_rust_native.order_by_key_and_measure(
-                    np.ascontiguousarray(category_key), np.ascontiguousarray(measure_values)
-                ))
-            else:
-                order = np.argsort(measure_values, kind="stable")
-                self.order = order[np.argsort(category_key[order], kind="stable")]
+            self.order = np.asarray(native.order_by_key_and_measure(
+                np.ascontiguousarray(category_key), np.ascontiguousarray(measure_values)
+            ))
             codes = [code[self.order] for code in codes]
         return codes
 
@@ -131,17 +123,11 @@ def segment_by_categories_and_slk_discontinuities(
     boundaries[0] = True
     slk_from = rows.column(measure_from)
     slk_to = rows.column(measure_to)
-    if _rust_native is not None:
-        segment_ids = _rust_native.segment_ids_by_discontinuity(
-            np.ascontiguousarray(boundaries, dtype=np.uint8),
-            np.ascontiguousarray(slk_from),
-            np.ascontiguousarray(slk_to),
-        )
-    else:
-        announce_fallback()
-        discontinuities = np.around(slk_to[:-1], 3) != np.around(slk_from[1:], 3)
-        boundaries[1:] |= discontinuities
-        segment_ids = np.cumsum(boundaries, dtype=np.int64) - 1
+    segment_ids = native.segment_ids_by_discontinuity(
+        np.ascontiguousarray(boundaries, dtype=np.uint8),
+        np.ascontiguousarray(slk_from),
+        np.ascontiguousarray(slk_to),
+    )
     return pandas.Series(segment_ids.astype("u8"), index=rows.index)
 
 def segment_by_categories_and_slk_true_discontinuities(
@@ -204,22 +190,13 @@ def segment_by_categories_and_slk_true_discontinuities(
     true_from = rows.column(measure_true_from)
     true_to = rows.column(measure_true_to)
 
-    if _rust_native is not None:
-        segment_ids = _rust_native.segment_ids_by_true_discontinuity(
-            np.ascontiguousarray(category_boundaries, dtype=np.uint8),
-            np.ascontiguousarray(slk_from),
-            np.ascontiguousarray(slk_to),
-            np.ascontiguousarray(true_from),
-            np.ascontiguousarray(true_to),
-        )
-    else:
-        announce_fallback()
-        slk_discontinuities = np.around(slk_to[:-1], 3) != np.around(slk_from[1:], 3)
-        true_discontinuities = np.around(true_to[:-1], 3) != np.around(true_from[1:], 3)
-
-        boundaries = category_boundaries.copy()
-        boundaries[1:] |= slk_discontinuities | true_discontinuities
-        segment_ids = np.cumsum(boundaries, dtype=np.int64) - 1
+    segment_ids = native.segment_ids_by_true_discontinuity(
+        np.ascontiguousarray(category_boundaries, dtype=np.uint8),
+        np.ascontiguousarray(slk_from),
+        np.ascontiguousarray(slk_to),
+        np.ascontiguousarray(true_from),
+        np.ascontiguousarray(true_to),
+    )
 
     return pandas.Series(segment_ids.astype("u8"), index=rows.index)
 

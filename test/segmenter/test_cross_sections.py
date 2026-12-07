@@ -1,4 +1,3 @@
-import pytest
 
 
 def test_cross_sections():
@@ -155,21 +154,6 @@ def test_cross_sections_skips_missing_group_keys():
     )
     assert set(result["xsp"]) == {"L1", "L3"}
     pd.testing.assert_frame_equal(result, expected)
-
-
-@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
-def test_cross_sections_numba_fallback_matches_native(monkeypatch):
-    import pandas as pd
-    import pytest
-    from pyroads.segmenter import cross_sections
-    import pyroads.segmenter._util.cross_sections.cross_sections as module
-    if module._rust_native is None or module._cross_sections_numba is None:
-        pytest.skip("needs both the Rust and Numba kernels")
-    data = pd.concat([_lanes(50), _lanes(30).assign(road_no="H002")], ignore_index=True)
-    native = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
-    monkeypatch.setattr(module, "_rust_native", None)
-    fallback = cross_sections(data, ["road_no"], ["xsp"], ("slk_from", "slk_to"), ("true_from", "true_to"))
-    pd.testing.assert_frame_equal(native, fallback, check_exact=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 import pandas as pd
-import pytest
 
 
 def test_recombine_segmentation_index():
@@ -94,14 +93,10 @@ def test_recombine_segmentation_index_leaves_unmatched_rows_empty():
     assert np.all(result.index == segmentation.index)
 
 
-@pytest.mark.filterwarnings("ignore:Rust binaries were not found:RuntimeWarning")
-def test_longest_overlap_positions_grouped_fallback_matches_native(monkeypatch):
+def test_longest_overlap_positions_grouped_matches_a_plain_scan():
     import numpy as np
-    import pytest
     from pyroads.segmenter._util import _kernels
 
-    if _kernels._rust_native is None:
-        pytest.skip("needs the Rust kernel")
     rng = np.random.default_rng(0)
     source_from = np.sort(rng.uniform(0, 100, 300))
     source_to = source_from + rng.uniform(0.01, 1, 300)
@@ -111,6 +106,13 @@ def test_longest_overlap_positions_grouped_fallback_matches_native(monkeypatch):
         output_from, output_to, np.array([0, 200, 200, 500]),
         source_from, source_to, np.array([0, 50, 100]), np.array([150, 50, 300]),
     )
-    native = _kernels.longest_overlap_positions_grouped(*arguments)
-    monkeypatch.setattr(_kernels, "_rust_native", None)
-    np.testing.assert_array_equal(_kernels.longest_overlap_positions_grouped(*arguments), native)
+    expected = np.full(len(output_from), -1, dtype=np.int64)
+    offsets, starts, ends = arguments[2], arguments[5], arguments[6]
+    for group in range(len(starts)):
+        for output in range(offsets[group], offsets[group + 1]):
+            best = 0.0
+            for source in range(starts[group], ends[group]):
+                overlap = min(output_to[output], source_to[source]) - max(output_from[output], source_from[source])
+                if overlap > best:
+                    best, expected[output] = overlap, source
+    np.testing.assert_array_equal(_kernels.longest_overlap_positions_grouped(*arguments), expected)

@@ -1,11 +1,6 @@
 import numpy as np
 
-from pyroads._backend import announce_fallback
-
-try:
-    import pyroads._native as _rust_native
-except ImportError:
-    _rust_native = None
+from pyroads._backend import native
 
 
 def _check_ranges(measure_from: np.ndarray, measure_to: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -16,13 +11,6 @@ def _check_ranges(measure_from: np.ndarray, measure_to: np.ndarray) -> tuple[np.
     if np.any(measure_from > measure_to):
         raise ValueError("measure from must be less than measure to")
     return measure_from, measure_to
-
-
-def _flatten(parts: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-    offsets = np.zeros(len(parts) + 1, dtype=np.int64)
-    np.cumsum([len(part) for part in parts], out=offsets[1:])
-    values = np.concatenate(parts).astype(np.float64) if parts else np.empty(0, dtype=np.float64)
-    return values, offsets
 
 
 def _split(values: np.ndarray, offsets: np.ndarray) -> list[np.ndarray]:
@@ -41,20 +29,13 @@ def linspace_steps_flat(
     ``values[offsets[i]:offsets[i + 1]]``.
     """
     measure_from, measure_to = _check_ranges(measure_from, measure_to)
-    if _rust_native is not None:
-        values, offsets = _rust_native.linspace_steps_batch(
-            np.ascontiguousarray(measure_from),
-            np.ascontiguousarray(measure_to),
-            np.full(measure_from.shape, multiples, dtype=np.float64),
-            np.full(measure_from.shape, minimum_length, dtype=np.float64),
-        )
-        return np.asarray(values), np.asarray(offsets, dtype=np.int64)
-
-    announce_fallback()
-    return _flatten([
-        linspace_steps(start, end, multiples, minimum_length)
-        for start, end in zip(measure_from, measure_to)
-    ])
+    values, offsets = native.linspace_steps_batch(
+        np.ascontiguousarray(measure_from),
+        np.ascontiguousarray(measure_to),
+        np.full(measure_from.shape, multiples, dtype=np.float64),
+        np.full(measure_from.shape, minimum_length, dtype=np.float64),
+    )
+    return np.asarray(values), np.asarray(offsets, dtype=np.int64)
 
 
 def linspace_steps_batch(
@@ -63,7 +44,7 @@ def linspace_steps_batch(
         multiples: float,
         minimum_length: float = 0.0,
     ) -> list[np.ndarray]:
-    """Expand independent intervals, using the native batch path when enabled."""
+    """Expand independent intervals like :func:`linspace_steps`."""
     return _split(*linspace_steps_flat(measure_from, measure_to, multiples, minimum_length))
 
 
@@ -76,20 +57,12 @@ def fixed_segment_boundaries_flat(
     measure_from, measure_to = _check_ranges(measure_from, measure_to)
     if segment_length <= 0:
         raise ValueError("segment_length must be positive")
-
-    if _rust_native is not None:
-        values, offsets = _rust_native.fixed_segment_boundaries_batch(
-            np.ascontiguousarray(measure_from),
-            np.ascontiguousarray(measure_to),
-            segment_length,
-        )
-        return np.asarray(values), np.asarray(offsets, dtype=np.int64)
-
-    announce_fallback()
-    return _flatten([
-        np.r_[start + np.arange(np.ceil((end - start) / segment_length)) * segment_length, end]
-        for start, end in zip(measure_from, measure_to)
-    ])
+    values, offsets = native.fixed_segment_boundaries_batch(
+        np.ascontiguousarray(measure_from),
+        np.ascontiguousarray(measure_to),
+        segment_length,
+    )
+    return np.asarray(values), np.asarray(offsets, dtype=np.int64)
 
 
 def fixed_segment_boundaries_batch(
@@ -139,33 +112,10 @@ def linspace_steps(measure_from: float, measure_to: float, multiples: float, min
     if measure_from > measure_to:
         raise ValueError("measure from must be less than measure to")
 
-    if _rust_native is not None:
-        values, offsets = _rust_native.linspace_steps_batch(
-            np.array([measure_from], dtype=np.float64),
-            np.array([measure_to], dtype=np.float64),
-            np.array([multiples], dtype=np.float64),
-            np.array([minimum_length], dtype=np.float64),
-        )
-        return np.asarray(values)[np.asarray(offsets[0]):np.asarray(offsets[1])]
-
-    announce_fallback()
-    left  = np.ceil (measure_from / multiples)
-    right = np.floor(measure_to   / multiples)
-    num   = right - left
-
-    result = (np.arange(0, num + 1) + left) * multiples
-
-    if len(result) == 0:
-        return np.array([measure_from, measure_to])
-    else:
-        if result[0] != measure_from:
-            if np.round(result[0] - measure_from, 6) < minimum_length:
-                result[0] = measure_from
-            else:
-                result = np.append([measure_from], result)
-        if result[-1] != measure_to:
-            if np.round(measure_to - result[-1], 6) < minimum_length:
-                result[-1] = measure_to
-            else:
-                result = np.append(result, [measure_to])
-    return result
+    values, offsets = native.linspace_steps_batch(
+        np.array([measure_from], dtype=np.float64),
+        np.array([measure_to], dtype=np.float64),
+        np.array([multiples], dtype=np.float64),
+        np.array([minimum_length], dtype=np.float64),
+    )
+    return np.asarray(values)[int(offsets[0]):int(offsets[1])]
