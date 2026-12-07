@@ -8,7 +8,9 @@ import pandas as pd
 
 from ._cumulative_p import cumulative_p
 from ._cumulative_q import cumulative_q
-from ._optimal_bisections import _rust_native, optimal_bisections
+from pyroads._backend import native
+
+from ._optimal_bisections import optimal_bisections
 
 
 def segment_ids_by_iterative_bisection(
@@ -63,17 +65,15 @@ def segment_ids_by_iterative_bisection(
         return splits[(splits > start) & (splits < end)]
 
     segment_lengths = _SegmentLengths(length_series)
-    native_splits = getattr(_rust_native, "homogeneous_splits", None)
     if (
-        native_splits is not None
-        and segment_lengths.prefix is not None
+        segment_lengths.prefix is not None
         and cumulative_split_statistic in (cumulative_p, cumulative_q)
         and row_count >= 2
     ):
         # Each segment's bisection depends only on its own rows, so the
         # native kernel bisects parts recursively (in parallel) and reaches
         # the same splits as the loop below.
-        splits = native_splits(
+        splits = native.homogeneous_splits(
             np.ascontiguousarray(variables, dtype=np.float64),
             np.ascontiguousarray(length, dtype=np.float64),
             segment_lengths.prefix,
