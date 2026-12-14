@@ -62,8 +62,7 @@ def _text_kind(arrow_or_dtype: Any, kind: str) -> Optional[str]:
         data_type = arrow_or_dtype.value_type if pa.types.is_dictionary(arrow_or_dtype) else arrow_or_dtype
         if pa.types.is_null(data_type):
             return None
-        textual = pa.types.is_string(data_type) or pa.types.is_large_string(data_type) or pa.types.is_string_view(data_type)
-        return "text" if textual else "number"
+        return "text" if _edge.is_text(data_type) else "number"
     import polars as pl
 
     if arrow_or_dtype == pl.Null:

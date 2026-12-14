@@ -26,7 +26,8 @@ fn value_error(error: impl std::fmt::Display) -> PyErr {
 /// Table, a Polars DataFrame, ...). The arrays are owned by the result, so
 /// the Python object may be released and the GIL dropped afterwards.
 pub(crate) fn import_table(table: &Bound<'_, PyAny>) -> PyResult<Vec<Column>> {
-    let capsule = table.call_method0("__arrow_c_stream__")?;
+    // Early Polars releases require the (optional) schema argument.
+    let capsule = table.call_method1("__arrow_c_stream__", (table.py().None(),))?;
     let capsule = capsule.cast::<PyCapsule>().map_err(PyErr::from)?;
     let pointer = capsule
         .pointer_checked(Some(c"arrow_array_stream"))?

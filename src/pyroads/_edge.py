@@ -31,14 +31,22 @@ def frame_kind(*frames: Any) -> Optional[FrameKind]:
     return kinds.pop() if len(kinds) == 1 else None
 
 
+def is_text(data_type: pa.DataType) -> bool:
+    """Whether an Arrow type holds strings (``string_view`` needs pyarrow 16)."""
+    is_view = getattr(pa.types, "is_string_view", None)
+    return (
+        pa.types.is_string(data_type)
+        or pa.types.is_large_string(data_type)
+        or (is_view is not None and is_view(data_type))
+    )
+
+
 def _encodable(data_type: pa.DataType) -> bool:
     """Whether the native encoder reads this type directly."""
     if pa.types.is_dictionary(data_type):
         return _encodable(data_type.value_type)
     return (
-        pa.types.is_string(data_type)
-        or pa.types.is_large_string(data_type)
-        or pa.types.is_string_view(data_type)
+        is_text(data_type)
         or pa.types.is_integer(data_type)
         or pa.types.is_boolean(data_type)
         or pa.types.is_null(data_type)

@@ -29,6 +29,14 @@ def _is_polars_dataframe(value: Any) -> bool:
     return isinstance(value, pl.DataFrame)
 
 
+def _infers_string() -> bool:
+    """Whether pandas stores text as Arrow strings (pandas 3, or the 2.x option)."""
+    try:
+        return bool(pd.get_option("future.infer_string"))
+    except (KeyError, AttributeError):  # pandas before 2.1 has no such option
+        return False
+
+
 def _polars_column_to_pandas(series: Any, pl: Any) -> Any:
     """Column values giving the same pandas column as ``series.to_list()``.
 
@@ -45,7 +53,7 @@ def _polars_column_to_pandas(series: Any, pl: Any) -> Any:
         return series.to_numpy()
     if dtype == pl.String or isinstance(dtype, (pl.Categorical, pl.Enum)):
         text = series.cast(pl.String)
-        if getattr(pd.options.future, "infer_string", False):
+        if _infers_string():
             # pandas 3 keeps text as Arrow, so the buffers carry over as they are.
             return pd.array(text.to_arrow(), dtype="str")
         return text.to_numpy()

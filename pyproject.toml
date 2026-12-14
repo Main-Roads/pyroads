@@ -18,7 +18,7 @@ maintainers = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-  "pandas",
+  "pandas>=2.0",
   "numpy",
   "pyarrow>=14",
   "deprecated",
@@ -26,7 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-polars = ["polars"]
+polars = ["polars>=1.3"]
 dev = ["pytest", "pre-commit", "ruff", "pyright"]
 
 [tool.maturin]
