@@ -9,7 +9,7 @@ import pandas as pd
 
 from . import _native_merge
 from . import _validation as validation
-from ._codes import AGG_INDEX_OF_MAX, AGG_INDEX_OF_MIN, AGG_KEEP_LONGEST, labels_at_positions, native_original_indices
+from ._codes import AGG_FIRST, AGG_INDEX_OF_MAX, AGG_INDEX_OF_MIN, AGG_KEEP_LONGEST, labels_at_positions, native_original_indices
 
 
 def merge_pandas(
@@ -45,7 +45,9 @@ def merge_pandas(
         else:
             numeric_actions.append(action)
 
-    original_indices, index_labels = native_original_indices(data.index)
+    original_indices = index_labels = None
+    if any(a.aggregation.type.value in (AGG_FIRST, AGG_INDEX_OF_MAX, AGG_INDEX_OF_MIN) for a in numeric_actions):
+        original_indices, index_labels = native_original_indices(data.index)
     numeric_results, categorical_results, total_groups = _native_merge.merge(
         "pandas", target, data, join_left, from_to, numeric_actions, categorical_actions, original_indices, n_jobs
     )
@@ -63,9 +65,9 @@ def merge_pandas(
     for action, values in zip(categorical_actions, categorical_results):
         output_data[action.rename] = values
 
-    result = target.copy()
+    result = target.copy(deep=int(pd.__version__.split(".")[0]) < 3)
     for action in column_actions:
-        result[action.rename] = pd.Series(output_data[action.rename], index=target.index)
+        result[action.rename] = pd.Series(output_data[action.rename], index=target.index, copy=False)
 
     elapsed = time.perf_counter() - start_time
     if verbose:

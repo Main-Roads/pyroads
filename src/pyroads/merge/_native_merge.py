@@ -161,8 +161,8 @@ def merge(
         kind == "pandas",
         n_jobs or 0,
     )
-    numeric = np.asarray(numeric).reshape(len(numeric_actions), n_target)
-    codes = np.asarray(codes).reshape(len(categorical_actions), n_target)
+    numeric = np.asarray(numeric).reshape(n_target, len(numeric_actions)).T
+    codes = np.asarray(codes).reshape(n_target, len(categorical_actions)).T
     categorical_results = [
         _grouped.decode(action_codes, decoders[action.column_name](np.asarray(rows, dtype=np.int64)))
         for action, action_codes, rows in zip(categorical_actions, codes, first_rows)

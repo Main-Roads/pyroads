@@ -201,10 +201,10 @@ fn aggregate_target(
         AGG_MAX | AGG_INDEX_OF_MAX => {
             let mut best_value = f64::NEG_INFINITY;
             let mut best_index = -1;
-            for (&value, &index) in values.iter().zip(original_indices) {
+            for (row, &value) in values.iter().enumerate() {
                 if !value.is_nan() && value > best_value {
                     best_value = value;
-                    best_index = index;
+                    best_index = row as i64;
                 }
             }
             if best_index < 0 {
@@ -212,16 +212,16 @@ fn aggregate_target(
             } else if agg_type == AGG_MAX {
                 best_value
             } else {
-                best_index as f64
+                original_indices[best_index as usize] as f64
             }
         }
         AGG_MIN | AGG_INDEX_OF_MIN => {
             let mut best_value = f64::INFINITY;
             let mut best_index = -1;
-            for (&value, &index) in values.iter().zip(original_indices) {
+            for (row, &value) in values.iter().enumerate() {
                 if !value.is_nan() && value < best_value {
                     best_value = value;
-                    best_index = index;
+                    best_index = row as i64;
                 }
             }
             if best_index < 0 {
@@ -229,7 +229,7 @@ fn aggregate_target(
             } else if agg_type == AGG_MIN {
                 best_value
             } else {
-                best_index as f64
+                original_indices[best_index as usize] as f64
             }
         }
         AGG_KEEP_LONGEST => {
@@ -1198,6 +1198,11 @@ impl GroupedMerge<'_> {
         // Each block finds and aggregates its targets' overlaps directly, so
         // the group's (target, data, overlap) pairs are never all held at once.
         let n_targets = target_last - target_first;
+        let need_lengths = self.agg_types.contains(&AGG_SUM_PROPORTION_OF_DATA);
+        let need_labels = self
+            .agg_types
+            .iter()
+            .any(|&agg| matches!(agg, AGG_FIRST | AGG_INDEX_OF_MIN | AGG_INDEX_OF_MAX));
         let n_numeric = self.agg_types.len();
         let n_categorical = self.category_columns.len();
         let fill_block = |block_first: usize,
@@ -1223,19 +1228,25 @@ impl GroupedMerge<'_> {
                 if rows.is_empty() {
                     continue;
                 }
-                data_lengths.clear();
-                data_lengths.extend(
-                    rows.iter()
-                        .map(|&row| self.data_ends[row] - self.data_starts[row]),
-                );
-                original.clear();
-                original.extend(rows.iter().map(|&row| self.original_indices.get(row)));
+                if need_lengths {
+                    data_lengths.clear();
+                    data_lengths.extend(
+                        rows.iter()
+                            .map(|&row| self.data_ends[row] - self.data_starts[row]),
+                    );
+                }
+                if need_labels {
+                    original.clear();
+                    original.extend(rows.iter().map(|&row| self.original_indices.get(row)));
+                }
                 let target_length = target_ends[target] - target_starts[target];
                 let local = target - block_first;
                 for action in 0..n_numeric {
                     let column = self.numeric_columns[action];
-                    values.clear();
-                    values.extend(rows.iter().map(|&row| column[row]));
+                    if action == 0 || !std::ptr::eq(column, self.numeric_columns[action - 1]) {
+                        values.clear();
+                        values.extend(rows.iter().map(|&row| column[row]));
+                    }
                     numeric_rows[local * n_numeric + action] = aggregate_target(
                         &values,
                         &overlaps,
@@ -1340,8 +1351,7 @@ fn gather<T: Copy + Send + Sync>(values: &[T], order: Option<&[usize]>) -> Optio
 }
 
 /// Flat merge inputs: rows in group order (`None` when already grouped),
-/// group offsets, and one slice per column in input row order, except the
-/// category codes, which are already in group order.
+/// group offsets, measures in input order and values in group order.
 struct MergeInputs<'a> {
     n_targets: usize,
     n_data: usize,
@@ -1355,7 +1365,7 @@ struct MergeInputs<'a> {
     data_ends: &'a [f64],
     /// Labels whose order `First` follows; row positions when absent.
     original_indices: Option<&'a [i64]>,
-    numeric: Vec<&'a [f64]>,
+    sorted_numeric: Vec<&'a [f64]>,
     agg_types: &'a [i64],
     percentiles: &'a [f64],
     sorted_categories: Vec<&'a [u32]>,
@@ -1374,7 +1384,10 @@ impl MergeInputs<'_> {
             || self
                 .original_indices
                 .is_some_and(|indices| indices.len() != n_data)
-            || self.numeric.iter().any(|column| column.len() != n_data)
+            || self
+                .sorted_numeric
+                .iter()
+                .any(|column| column.len() != n_grouped)
             || self
                 .sorted_categories
                 .iter()
@@ -1382,7 +1395,7 @@ impl MergeInputs<'_> {
         {
             return Err("data id, interval, index and value arrays must have matching lengths");
         }
-        if self.numeric.len() != self.agg_types.len()
+        if self.sorted_numeric.len() != self.agg_types.len()
             || self.percentiles.len() != self.agg_types.len()
         {
             return Err("numeric values, agg_types and percentiles must have one entry per action");
@@ -1390,9 +1403,8 @@ impl MergeInputs<'_> {
         Ok(())
     }
 
-    /// Merge every group; results are `(n_numeric, n_targets)` and
-    /// `(n_categorical, n_targets)` in target row order.
-    fn run(&self) -> Result<(Vec<f64>, Vec<i64>), String> {
+    /// Return row-major results in target order.
+    fn run(self) -> Result<(Vec<f64>, Vec<i64>), String> {
         let target_order = self.target_order.as_deref();
         let data_order = self.data_order.as_deref();
         let sorted_target_starts = gather(self.target_starts, target_order);
@@ -1408,11 +1420,6 @@ impl MergeInputs<'_> {
             (None, Some(order)) => Labels::Positions(order),
             (None, None) => Labels::Rows(self.n_data),
         };
-        let sorted_numeric: Vec<Option<Vec<f64>>> = self
-            .numeric
-            .iter()
-            .map(|column| gather(column, data_order))
-            .collect();
         let merge = GroupedMerge {
             target_starts: sorted_target_starts
                 .as_deref()
@@ -1423,33 +1430,27 @@ impl MergeInputs<'_> {
             data_ends: sorted_data_ends.as_deref().unwrap_or(self.data_ends),
             data_offsets: &self.data_offsets,
             original_indices: labels,
-            numeric_columns: sorted_numeric
-                .iter()
-                .zip(&self.numeric)
-                .map(|(sorted, &column)| sorted.as_deref().unwrap_or(column))
-                .collect(),
+            numeric_columns: self.sorted_numeric,
             agg_types: self.agg_types,
             percentiles: self.percentiles,
-            category_columns: self.sorted_categories.clone(),
+            category_columns: self.sorted_categories,
         };
         merge.validate()?;
-        let (numeric_rows, categorical_rows) = merge.run();
-        Ok((
-            scatter_rows(
-                &numeric_rows,
-                self.agg_types.len(),
-                target_order,
-                self.n_targets,
-                MISSING,
-            ),
-            scatter_rows(
-                &categorical_rows,
-                self.sorted_categories.len(),
-                target_order,
-                self.n_targets,
-                -1,
-            ),
-        ))
+        let (mut numeric, mut categorical) = merge.run();
+        if let Some(mut order) = self.target_order {
+            let (num, cat) = (self.agg_types.len(), merge.category_columns.len());
+            numeric.resize(self.n_targets * num, MISSING);
+            categorical.resize(self.n_targets * cat, -1);
+            restore_order(&mut order, |a, b| {
+                for column in 0..num {
+                    numeric.swap(a * num + column, b * num + column);
+                }
+                for column in 0..cat {
+                    categorical.swap(a * cat + column, b * cat + column);
+                }
+            });
+        }
+        Ok((numeric, categorical))
     }
 }
 
@@ -1496,8 +1497,8 @@ fn group_ids<'py>(
 /// interval start and end; ``data`` the same, then value columns.
 /// ``numeric_columns`` and ``category_columns`` give, per action, the
 /// position of its column among the value columns. Returns the numeric
-/// results ``(n_numeric, n_targets)``, the category codes
-/// ``(n_categorical, n_targets)`` (-1 for none), and for each categorical
+/// results ``(n_targets, n_numeric)``, the category codes
+/// ``(n_targets, n_categorical)`` (-1 for none), and for each categorical
 /// action the data row where each code first appears, and the number of groups.
 #[pyfunction]
 #[pyo3(signature = (
@@ -1559,7 +1560,11 @@ fn merge_frames<'py>(
         let mut floats: HashMap<usize, std::borrow::Cow<[f64]>> = HashMap::new();
         for &column in &numeric_columns {
             if let std::collections::hash_map::Entry::Vacant(entry) = floats.entry(column) {
-                entry.insert(encode::as_f64(&values[column])?);
+                let values = encode::as_f64(&values[column])?;
+                entry.insert(match gather(&values, data_order.as_deref()) {
+                    Some(sorted) => std::borrow::Cow::Owned(sorted),
+                    None => values,
+                });
             }
         }
         // Category codes are kept in group order only.
@@ -1590,7 +1595,7 @@ fn merge_frames<'py>(
             data_starts: &data_starts,
             data_ends: &data_ends,
             original_indices,
-            numeric: numeric_columns
+            sorted_numeric: numeric_columns
                 .iter()
                 .map(|column| floats[column].as_ref())
                 .collect(),
@@ -1676,47 +1681,18 @@ fn with_threads<R: Send>(n_threads: usize, f: impl FnOnce() -> R + Send) -> Resu
     Ok(sized_pool(n_threads)?.install(f))
 }
 
-/// Turn row-major `(n_sorted_targets, width)` results into row-major
-/// `(width, n_targets)` in target order, filling targets without a group.
-fn scatter_rows<T: Copy + Send + Sync>(
-    rows: &[T],
-    width: usize,
-    order: Option<&[usize]>,
-    n_targets: usize,
-    missing: T,
-) -> Vec<T> {
-    let mut out = vec![missing; width * n_targets];
-    if width == 0 {
-        return out;
-    }
-    let sorted_targets = rows.len() / width;
-    for_each_indexed_mut_chunks(&mut out, n_targets, |column, out_column| {
-        for position in 0..sorted_targets {
-            let target = order.map_or(position, |order| order[position]);
-            out_column[target] = rows[position * width + column];
+/// Follow each permutation cycle using its first row as scratch. A chain
+/// ending in the padded tail brings a missing row back to its starting slot.
+fn restore_order(order: &mut [usize], mut swap: impl FnMut(usize, usize)) {
+    for start in 0..order.len() {
+        let mut row = start;
+        while row < order.len() && order[row] != usize::MAX {
+            row = std::mem::replace(&mut order[row], usize::MAX);
+            if row == start {
+                break;
+            }
+            swap(start, row);
         }
-    });
-    out
-}
-
-fn for_each_indexed_mut_chunks<T, F>(items: &mut [T], chunk_size: usize, f: F)
-where
-    T: Send,
-    F: Fn(usize, &mut [T]) + Sync + Send,
-{
-    if chunk_size == 0 {
-        return;
-    }
-    if items.len() >= PARALLEL_MIN_ELEMENTS {
-        items
-            .par_chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(index, chunk)| f(index, chunk));
-    } else {
-        items
-            .chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(index, chunk)| f(index, chunk));
     }
 }
 
@@ -2739,14 +2715,9 @@ mod tests {
         assert_eq!(offsets, vec![0, 2, 3, 4]);
         assert!(group_order("ids", &[0, 3], 3).is_err());
         // Rows 1, 0 and 2 of the sorted results go back to targets 3, 0, 2.
-        let scattered = scatter_rows(
-            &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0],
-            2,
-            Some(&[3, 0, 2]),
-            4,
-            -1.0,
-        );
-        assert_eq!(scattered, vec![2.0, -1.0, 3.0, 1.0, 20.0, -1.0, 30.0, 10.0]);
+        let mut rows = [1, 2, 3, -1];
+        restore_order(&mut [3, 0, 2], |a, b| rows.swap(a, b));
+        assert_eq!(rows, [2, -1, 3, 1]);
     }
 
     #[test]
