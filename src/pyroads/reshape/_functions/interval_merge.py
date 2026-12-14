@@ -138,10 +138,18 @@ def interval_merge(
 	##rename
 	left_copy = left_copy.rename(columns=slk_dict)
 	right_copy = right_copy.rename(columns=slk_dict)
-	
-	#Stretch
-	left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, keep_ranges=use_ranges)	
-	right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd)
+
+	# Each left row's own range, in kilometres rounded to the metre, to give
+	# back with its segment.
+	left_measures = [slk_dict[name] for name in (start_left, start_true_left, end_left, end_true_left) if bool(name)]
+	slks = [name for name in dict.fromkeys(slk_dict.values()) if name in left_measures] if use_ranges else []
+	for slk in slks:
+		left_copy['org_' + slk] = as_metres(left_copy[slk]) / 1000
+
+	#Stretch onto a grid of `gcd` metres, keeping positions in metres so that
+	#`get_segments` sees neighbouring cells as touching.
+	left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, as_km=False)
+	right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd, as_km=False)
 	
 	# Now that they have the same names, the mutual ID variables are the same as the parameter left_id_vars to the maximum mutual length of the id_vars
 	left_stretched = left_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in left_stretched.columns])
@@ -151,14 +159,9 @@ def interval_merge(
 	joined = left_stretched.join(right_stretched, how='left')
 
 	if use_ranges:
-		# change the name of the original SLKs before creating segments to avoid confusion
-		slks = list(dict.fromkeys(i for i in slk_dict.values() if i in joined.columns))
-		joined.columns = ['org_' + col if col in slks else col for col in joined.columns]
-		org_slks = ['org_' + i for i in slks]
-		id_vars = id_vars + org_slks
+		id_vars = id_vars + ['org_' + i for i in slks]
 		joined = joined.reset_index()
 	else:
-		slks = []
 		joined = joined[~joined.index.duplicated(keep='first')].reset_index()
 
 	summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=id_vars, split_at=split_at, summarise=summarise, _validity_columns=_validity_columns)

@@ -38,6 +38,13 @@
   column types.
 - The performance logger reports both pandas and Polars merges as
   `on_slk_intervals`.
+- `interval_merge` returns one row per left row (with `use_ranges=True`, the
+  default) or per run of touching left rows with equal split values
+  (`use_ranges=False`), with right values summarised over the whole row and
+  weighted by length. It used to return one row per grid cell of the common
+  step, each with its own end, and summaries of that cell alone: positions
+  were in kilometres while the step was in metres, so no two cells were seen
+  as touching.
 
 ### Added
 
@@ -97,6 +104,9 @@ Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
   `TypeError` when a text column had a missing value.
 - `get_segments(..., summarise=False)` raised `UnboundLocalError`; it now
   returns each row with the id of its segment.
+- `get_segments` failed on pandas 3 when a text or categorical `split_at`
+  column had missing values, and merged missing values with real `-1`
+  values. Missing values now form their own segments, as before.
 
 ### Packaging
 

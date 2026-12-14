@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from pyroads.merge import Action, Aggregation, on_slk_intervals
 
@@ -66,7 +67,8 @@ def test_interval_merge_uses_slk_and_true_lengths_for_the_common_step(capsys):
     # The step used to come from the true lengths only (100 m), so stretch
     # fell back to 50 m on one side and rows failed to join.
     assert "too large" not in capsys.readouterr().out
-    assert result.loc[result["L"] == "x", "v_max"].tolist() == [1.0, 1.0, 2.0]
+    # Row x covers 50 m cells at 0, 50 and 100 m, which meet v = 1, 1 and 2.
+    assert result.loc[result["L"] == "x", "v_max"].tolist() == [2.0]
 
 
 def test_interval_merge_column_order_is_stable():
@@ -75,3 +77,18 @@ def test_interval_merge_column_order_is_stable():
     left, right = _true_and_slk_frames()
     result = interval_merge(left, right, id_vars=["road"], start="s", end="e", start_true="ts", end_true="te", summarise={"v": "max"})
     assert list(result.columns) == ["road", "L", "START_SLK", "START_TRUE", "END_SLK", "END_TRUE", "v_max"]
+
+
+def test_interval_merge_summarises_each_left_row_over_its_length():
+    from pyroads.reshape import interval_merge
+
+    left = pd.DataFrame({"road": ["A", "A", "A"], "s": [0.0, 0.3, 0.5], "e": [0.3, 0.5, 0.6], "surf": ["X", "Y", "Y"]})
+    right = pd.DataFrame({"road": ["A", "A", "A"], "s": [0.0, 0.1, 0.4], "e": [0.1, 0.4, 0.6], "v": [1.0, 2.0, 3.0]})
+    by_row = interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": ["max", "mean"]})
+    assert by_row[["START_SLK", "END_SLK"]].values.tolist() == [[0.0, 0.3], [0.3, 0.5], [0.5, 0.6]]
+    assert by_row["v_max"].tolist() == [2.0, 3.0, 3.0]
+    assert by_row["v_mean"].tolist() == pytest.approx([5 / 3, 2.5, 3.0])
+    # Without the row ranges, touching rows with the same split values merge.
+    merged = interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": "mean"}, use_ranges=False)
+    assert merged[["START_SLK", "END_SLK", "surf"]].values.tolist() == [[0.0, 0.3, "X"], [0.3, 0.6, "Y"]]
+    assert merged["v_mean"].tolist() == pytest.approx([5 / 3, 8 / 3])
