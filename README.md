@@ -18,8 +18,8 @@ need a source build with a Rust toolchain.
 
 These wheels include the Rust extension, so Windows and Databricks users do not
 need Rust or a C compiler installed locally. pip installs the runtime
-dependencies: pandas, NumPy, pyarrow 14 or newer, `deprecated` and
-`requests`. Polars is optional (`pyroads[polars]`).
+dependencies: pandas 2.0 or newer, NumPy, pyarrow 14 or newer, `deprecated`
+and `requests`. Polars 1.3 or newer is optional (`pyroads[polars]`).
 
 #### Install the latest compatible wheel
 
@@ -209,6 +209,11 @@ compatible ArcGIS REST endpoint. `query_params` replaces all defaults;
 `additional_params` and legacy keyword arguments override selected defaults.
 
 ## Compatibility
+
+Every public function accepts pandas DataFrames or Polars DataFrames and
+returns the same type. Polars results mark a missing value `null` and keep a
+NaN that arithmetic produced; Polars frames have no index, so "index"
+outputs are row positions.
 
 The consolidated package preserves the public function behavior while moving
 the import paths under `pyroads`. Existing standalone repositories remain
