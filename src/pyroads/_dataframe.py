@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import wraps
 import inspect
+import sys
 from typing import Any, Callable, Dict, Iterable, Optional, Set
 
 import numpy as np
@@ -22,11 +23,8 @@ def _polars_module() -> Any:
 
 
 def _is_polars_dataframe(value: Any) -> bool:
-    try:
-        pl = _polars_module()
-    except ImportError:
-        return False
-    return isinstance(value, pl.DataFrame)
+    # A real Polars frame (including a subclass) already has Polars loaded.
+    return isinstance(value, getattr(sys.modules.get("polars"), "DataFrame", ()))
 
 
 def _infers_string() -> bool:
