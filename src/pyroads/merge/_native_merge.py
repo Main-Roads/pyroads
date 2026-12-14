@@ -13,9 +13,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from pyroads import _edge
 from pyroads._backend import native
+from pyroads._dataframe import _infers_string
 
 from . import _grouped
 from ._codes import agg_type_code
@@ -86,7 +89,7 @@ def _pandas_columns(
                 codes, uniques = _grouped.factorize(data[name])
                 column = _edge.masked_codes(codes)
                 decoders[name] = lambda rows, codes=codes, uniques=uniques: uniques[codes[rows]]
-            else:
+            elif not (_infers_string() and _edge.is_text(column.type)):
                 decoders[name] = lambda rows, series=data[name]: series.iloc[rows].to_numpy(dtype=object)
         data_columns.append(column)
     return target_columns, data_columns, decoders
@@ -111,9 +114,7 @@ def _polars_columns(
     for name in values:
         column = data[name]
         if name in categorical:
-            if _edge.polars_encodable(column.dtype):
-                decoders[name] = lambda rows, series=column: np.asarray(series.gather(rows).to_list(), dtype=object)
-            else:
+            if not _edge.polars_encodable(column.dtype):
                 codes, uniques = _grouped.polars_factorize(column)
                 column = pl.Series(_edge.masked_codes(codes))
                 decoders[name] = lambda rows, codes=codes, uniques=uniques: uniques[codes[rows]]
@@ -121,6 +122,20 @@ def _polars_columns(
             column = _polars_float(column)
         data_columns.append(column)
     return target_columns, data_columns, decoders
+
+
+def _decode(kind: str, series: Any, codes: np.ndarray, first: np.ndarray, decoder: Optional[Decoder]) -> Any:
+    if decoder is not None:
+        return _grouped.decode(codes, decoder(first))
+    # Compose the two takes before reading any strings. Null indices cover
+    # unmatched targets, including an entirely empty source dictionary.
+    rows = pc.take(pa.array(first), pa.array(codes, mask=codes < 0))
+    if kind == "pandas":
+        return pd.array(pc.take(_edge.pandas_arrow(series), rows), dtype="str")
+    import polars as pl
+
+    taken = series.gather(pl.Series(rows))
+    return taken.cast(pl.String) if isinstance(series.dtype, (pl.Categorical, pl.Enum)) else taken
 
 
 def merge(
@@ -133,9 +148,9 @@ def merge(
     categorical_actions: Sequence[Any],
     original_indices: Optional[np.ndarray],
     n_jobs: Optional[int],
-) -> Tuple[np.ndarray, List[np.ndarray], int]:
+) -> Tuple[np.ndarray, List[Any], int]:
     """Return numeric results ``(n_numeric, n_target)``, decoded categorical
-    results (object arrays, ``None`` where nothing overlaps) and the number of groups.
+    results (missing where nothing overlaps) and the number of groups.
     """
     values = list(dict.fromkeys(action.column_name for action in [*numeric_actions, *categorical_actions]))
     categorical = {action.column_name for action in categorical_actions}
@@ -164,7 +179,7 @@ def merge(
     numeric = np.asarray(numeric).reshape(n_target, len(numeric_actions)).T
     codes = np.asarray(codes).reshape(n_target, len(categorical_actions)).T
     categorical_results = [
-        _grouped.decode(action_codes, decoders[action.column_name](np.asarray(rows, dtype=np.int64)))
+        _decode(kind, data[action.column_name], action_codes, rows, decoders.get(action.column_name))
         for action, action_codes, rows in zip(categorical_actions, codes, first_rows)
     ]
     return numeric, categorical_results, n_groups
