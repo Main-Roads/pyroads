@@ -298,7 +298,7 @@ def measure(workload: str, kind: str, repeats: int, allocations: bool) -> Dict[s
     before = _rss_kib()
     _reset_hwm()
     result = call()
-    peak = _hwm_kib() - before
+    peak = max(0, _hwm_kib() - before)
     rows_out = _rows(result)
     output_bytes = _output_bytes(result)
     del result
@@ -325,7 +325,7 @@ def measure(workload: str, kind: str, repeats: int, allocations: bool) -> Dict[s
         "rows_out": rows_out,
         "output_bytes": output_bytes,
         "cold_peak_mib": cold_peak / 1024,
-        "cold_increase_mib": (cold_peak - cold_before) / 1024,
+        "cold_increase_mib": max(0, cold_peak - cold_before) / 1024,
         "retained_mib": retained / 1024,
         **extra,
         "median_ms": statistics.median(times) * 1e3,
