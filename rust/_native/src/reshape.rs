@@ -36,19 +36,19 @@ fn metres(
 }
 
 /// Parts of each row and the position of each part within its row.
-fn parts(start: &[f64], end: &[f64], length: f64) -> (Vec<usize>, Vec<f64>) {
+fn parts(start: &[f64], end: &[f64], length: f64) -> Result<(Vec<usize>, Vec<f64>), String> {
     let counts: Vec<usize> = start
         .iter()
         .zip(end)
         .map(|(&start, &end)| fixed_segment_count(start, end, length))
         .collect();
-    let (source, _) = fill_rows(&counts, |row, sources: &mut [usize]| sources.fill(row));
+    let (source, _) = fill_rows(&counts, |row, sources: &mut [usize]| sources.fill(row))?;
     let (part, _) = fill_rows(&counts, |_, parts: &mut [f64]| {
         for (index, part) in parts.iter_mut().enumerate() {
             *part = index as f64;
         }
-    });
-    (source, part)
+    })?;
+    Ok((source, part))
 }
 
 fn map_output<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
@@ -102,7 +102,7 @@ pub(crate) fn make_segments_frame<'py>(
         if max_segment <= 0.0 {
             return Err("segment_length must be positive".into());
         }
-        let (source, part) = parts(start, end, max_segment);
+        let (source, part) = parts(start, end, max_segment)?;
         let m = source.len();
         let start_end: Vec<bool> =
             map_output(m, |i| end[source[i]] - start[source[i]] <= max_segment);
@@ -297,7 +297,7 @@ pub(crate) fn stretch_frame<'py>(
                 "fixed segment arrays must match and segment_length must be positive".into(),
             );
         }
-        let (source, part) = parts(start, end, length);
+        let (source, part) = parts(start, end, length)?;
         let m = source.len();
         let mut out = Vec::with_capacity(3 * n_measures);
         for measure in 0..n_measures {
