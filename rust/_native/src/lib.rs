@@ -2072,6 +2072,26 @@ fn matrix_rows(values: &[f64], n_values: usize, start: usize, end: usize) -> Vec
         .collect()
 }
 
+/// With nonnegative lengths, the valid neighbourhoods form one interval.
+/// Stop summing at each edge as soon as it clears the threshold, preserving
+/// the direction of floating-point addition used by the cumulative mask.
+fn split_range(lengths: &[f64], minimum: f64) -> Option<std::ops::Range<usize>> {
+    if !lengths.iter().all(|&length| length >= 0.0) {
+        return None;
+    }
+    let edge = |reverse: bool| {
+        let mut total = 0.0;
+        for i in 0..lengths.len() {
+            total += lengths[if reverse { lengths.len() - 1 - i } else { i }];
+            if total > minimum {
+                return i + usize::from(i > 0);
+            }
+        }
+        lengths.len()
+    };
+    Some(edge(false)..lengths.len() - edge(true))
+}
+
 /// Positions where the mean P (`q_statistic == false`) or Q statistic over
 /// all variables is smallest (or largest when `maximize`), considering only
 /// splits that leave more than the minimum length on both sides.
@@ -2085,20 +2105,23 @@ fn optimal_bisection_positions(
     BISECT_SCRATCH.with(|scratch| {
         let scratch = &mut *scratch.borrow_mut();
         let n_values = lengths.len();
+        let range = split_range(lengths, minimum_segment_length);
         let (left, right) = (&mut scratch.left, &mut scratch.right);
-        left.clear();
-        left.resize(n_values, 0.0);
-        right.clear();
-        right.resize(n_values, 0.0);
-        let mut total = 0.0;
-        for index in 0..n_values {
-            total += lengths[index];
-            left[index] = total;
-        }
-        total = 0.0;
-        for index in (0..n_values).rev() {
-            total += lengths[index];
-            right[index] = total;
+        if range.is_none() {
+            left.clear();
+            left.resize(n_values, 0.0);
+            right.clear();
+            right.resize(n_values, 0.0);
+            let mut total = 0.0;
+            for index in 0..n_values {
+                total += lengths[index];
+                left[index] = total;
+            }
+            total = 0.0;
+            for index in (0..n_values).rev() {
+                total += lengths[index];
+                right[index] = total;
+            }
         }
 
         // Match the existing Python mask expansion: a split is retained only
@@ -2107,11 +2130,15 @@ fn optimal_bisection_positions(
             left[index] > minimum_segment_length && right[index] > minimum_segment_length
         };
         let valid = |index: usize| {
+            if range.is_some() {
+                return true;
+            }
             let start = index.saturating_sub(1);
             let end = (index + 1).min(n_values - 1);
             (start..=end).all(fits)
         };
-        let Some(first) = (0..n_values).find(|&index| valid(index)) else {
+        let candidates = range.clone().unwrap_or(0..n_values);
+        let Some(first) = candidates.clone().find(|&index| valid(index)) else {
             return Vec::new();
         };
 
@@ -2129,32 +2156,24 @@ fn optimal_bisection_positions(
             );
         }
         let n_variables = rows.len() as f64;
-        let candidates = || {
-            (first.max(1)..n_values)
-                .filter(|&index| valid(index))
-                .map(|index| (index, objective[index - 1] / n_variables))
-        };
-        let best = if maximize {
-            candidates()
-                .map(|(_, value)| value)
-                .fold(f64::NEG_INFINITY, f64::max)
+        let mut best = if maximize {
+            f64::NEG_INFINITY
         } else {
-            candidates()
-                .map(|(_, value)| value)
-                .fold(f64::INFINITY, f64::min)
+            f64::INFINITY
         };
         // Positions are counted from the first valid split, as before.
         let mut positions = Vec::new();
-        let mut rank = 0;
-        for index in first..n_values {
-            if !valid(index) {
-                continue;
+        for (rank, index) in (first.max(1)..candidates.end)
+            .filter(|&i| valid(i))
+            .enumerate()
+        {
+            let value = objective[index - 1] / n_variables;
+            if if maximize { value > best } else { value < best } {
+                positions.clear();
+                best = value;
             }
-            if index > 0 && objective[index - 1] / n_variables == best {
+            if value == best {
                 positions.push(rank + first);
-            }
-            if index > 0 {
-                rank += 1;
             }
         }
         positions
@@ -2203,43 +2222,42 @@ impl HomogeneousSplitter<'_> {
 
     /// Bisect `start..end`, then every resulting part that is still too
     /// long, until no part is too long or a part cannot be split.
-    fn split(&self, start: usize, end: usize, splits: &mut Vec<usize>) {
-        let positions = self.bisect(start, end);
-        if positions.is_empty() {
+    fn split(&self, mut start: usize, mut end: usize, splits: &mut Vec<usize>) {
+        loop {
+            let positions = self.bisect(start, end);
+            if positions.is_empty() {
+                return;
+            }
+            let mut bounds = Vec::with_capacity(positions.len() + 2);
+            bounds.push(start);
+            bounds.extend(&positions);
+            bounds.push(end);
+            splits.extend(&positions);
+            let parts: Vec<(usize, usize)> = bounds
+                .windows(2)
+                .map(|window| (window[0], window[1]))
+                .filter(|&(part_start, part_end)| self.too_long(part_start, part_end))
+                .collect();
+            if let &[(a, b)] = parts.as_slice() {
+                (start, end) = (a, b);
+                continue;
+            }
+            if end - start >= PARALLEL_MIN_ITEMS && parts.len() > 1 {
+                let nested: Vec<Vec<usize>> = parts
+                    .par_iter()
+                    .map(|&(part_start, part_end)| {
+                        let mut part_splits = Vec::new();
+                        self.split(part_start, part_end, &mut part_splits);
+                        part_splits
+                    })
+                    .collect();
+                splits.extend(nested.into_iter().flatten());
+            } else {
+                for (a, b) in parts {
+                    self.split(a, b, splits);
+                }
+            }
             return;
-        }
-        let mut bounds = Vec::with_capacity(positions.len() + 2);
-        bounds.push(start);
-        bounds.extend(&positions);
-        bounds.push(end);
-        splits.extend(&positions);
-        let parts: Vec<(usize, usize)> = bounds
-            .windows(2)
-            .map(|window| (window[0], window[1]))
-            .filter(|&(part_start, part_end)| self.too_long(part_start, part_end))
-            .collect();
-        let large = end - start >= PARALLEL_MIN_ITEMS;
-        let nested: Vec<Vec<usize>> = if large && parts.len() > 1 {
-            parts
-                .par_iter()
-                .map(|&(part_start, part_end)| {
-                    let mut part_splits = Vec::new();
-                    self.split(part_start, part_end, &mut part_splits);
-                    part_splits
-                })
-                .collect()
-        } else {
-            parts
-                .iter()
-                .map(|&(part_start, part_end)| {
-                    let mut part_splits = Vec::new();
-                    self.split(part_start, part_end, &mut part_splits);
-                    part_splits
-                })
-                .collect()
-        };
-        for part_splits in nested {
-            splits.extend(part_splits);
         }
     }
 }
@@ -2752,6 +2770,27 @@ mod tests {
         let mut rows = [1, 2, 3, -1];
         restore_order(&mut [3, 0, 2], |a, b| rows.swap(a, b));
         assert_eq!(rows, [2, -1, 3, 1]);
+    }
+
+    #[test]
+    fn split_ranges_match_the_expanded_cumulative_mask() {
+        for lengths in [&[0.01; 20][..], &[0.0, 0.2, 0.3, 0.0, 0.5], &[], &[1.0]] {
+            for minimum in [0.0, 0.05, 0.2, 1.0] {
+                let valid: Vec<_> = (0..lengths.len())
+                    .filter(|&i| {
+                        (i.saturating_sub(1)..=(i + 1).min(lengths.len() - 1)).all(|j| {
+                            lengths[..=j].iter().sum::<f64>() > minimum
+                                && lengths[j..].iter().rev().sum::<f64>() > minimum
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    split_range(lengths, minimum).unwrap().collect::<Vec<_>>(),
+                    valid
+                );
+            }
+        }
+        assert!(split_range(&[1.0, -1.0], 0.1).is_none());
     }
 
     #[test]
