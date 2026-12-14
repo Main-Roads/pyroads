@@ -367,7 +367,9 @@ pub(crate) fn repeated_reductions<'py>(
     {
         return Err(value_error("counts and offsets must describe the values"));
     }
-    let out = py.detach(|| reduce_repeated(values, counts, &offsets));
+    let out = py
+        .detach(|| with_threads(0, || reduce_repeated(values, counts, &offsets)))
+        .map_err(value_error)?;
     Ok((
         PyArray1::from_vec(py, out.sum).unbind(),
         PyArray1::from_vec(py, out.valid).unbind(),
