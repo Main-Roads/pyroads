@@ -66,7 +66,7 @@ def split_rows_by_category_to_max_segment_length(
     if kind == "polars":
         import polars as pl
 
-        rows = pl.Series(np.repeat(segment_row, counts)).cast(pl.get_index_type())
+        rows = frames.polars_group_rows(segment_row, counts)
         columns: dict[str, Any] = {category: data[category].gather(rows) for category in categories}
         del rows
         columns["segment_index"] = np.repeat(segment_id.astype(np.int64), counts)

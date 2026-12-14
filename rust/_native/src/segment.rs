@@ -402,8 +402,9 @@ fn overlay_group(
 
 struct OverlayOutput {
     rows: OverlayRows,
-    /// For each output row, a stacked row position holding its key values.
+    /// One stacked key position and output row count per group.
     key_row: Vec<i64>,
+    counts: Vec<i64>,
 }
 
 fn run_overlay(
@@ -447,7 +448,7 @@ fn run_overlay(
     drop(groups);
     let total = buckets.rows.len();
     // A gap in either input can introduce an extra boundary. Reserve for
-    // distinct endpoints on each side, without doubling all seven columns
+    // distinct endpoints on each side, without doubling all six columns
     // when the output just exceeds the number of input rows.
     let mut capacity = total;
     for group in 0..buckets.len() {
@@ -474,20 +475,23 @@ fn run_overlay(
             original_index: Vec::with_capacity(capacity),
             additional_index: Vec::with_capacity(capacity),
         },
-        key_row: Vec::with_capacity(capacity),
+        key_row: Vec::with_capacity(buckets.len()),
+        counts: Vec::with_capacity(buckets.len()),
     };
     for group in 0..buckets.len() {
         let rows = buckets.group(group);
+        let before = output.rows.true_from.len();
         overlay_group(
             rows,
             n_first,
             [&measures[0], &measures[1]],
             &mut output.rows,
         );
-        output.key_row.resize(
-            output.rows.true_from.len(),
-            rows.first().copied().unwrap_or(0) as i64,
-        );
+        let count = output.rows.true_from.len() - before;
+        if count > 0 {
+            output.key_row.push(rows[0] as i64);
+            output.counts.push(count as i64);
+        }
     }
     Ok(Ok(output))
 }
@@ -501,13 +505,14 @@ type OverlayResult = (
     Py<PyArray1<f64>>,
     Py<PyArray1<f64>>,
     Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
 );
 
 /// `split_rows_by_segmentation` in one call. Each table holds the keys, then
 /// SLK from/to and true from/to. Returns the first failed check (part 0 or
 /// 1), or `None` and `(true_from, true_to, slk_from, slk_to, original,
-/// additional, key_row)`: row positions in each table (NaN for none), and a
-/// stacked row position (first table, then second) with the row's keys.
+/// additional, key_row, counts)`: row positions in each table (NaN for none),
+/// then each group's stacked key position and output size.
 #[pyfunction]
 #[pyo3(signature = (first, second, n_keys, relax_slk_checks, n_threads = 0))]
 pub(crate) fn overlay_frames<'py>(
@@ -540,6 +545,7 @@ pub(crate) fn overlay_frames<'py>(
             OverlayOutput {
                 rows: OverlayRows::default(),
                 key_row: Vec::new(),
+                counts: Vec::new(),
             },
         ),
     };
@@ -553,6 +559,7 @@ pub(crate) fn overlay_frames<'py>(
         PyArray1::from_vec(py, rows.original_index).unbind(),
         PyArray1::from_vec(py, rows.additional_index).unbind(),
         PyArray1::from_vec(py, output.key_row).unbind(),
+        PyArray1::from_vec(py, output.counts).unbind(),
     ))
 }
 
