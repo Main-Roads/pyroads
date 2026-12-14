@@ -1,8 +1,7 @@
 """Interval merge for Polars frames.
 
-Validation and dataframe glue are Polars-native. Group ids are computed in
-Polars, and the merge itself runs through the same grouped native kernel as
-the pandas path (see :mod:`._grouped`), so both return identical results.
+Validation and dataframe glue are Polars-native. Grouping and aggregation
+use the same Rust kernel as the pandas path.
 """
 
 from __future__ import annotations
@@ -227,7 +226,7 @@ def merge_polars(
     for action, values in zip(numeric_actions, numeric_results):
         output_columns[action.rename] = _float_column(action.rename, values)
     for action, values in zip(categorical_actions, categorical_results):
-        output_columns[action.rename] = pl.Series(action.rename, values.tolist())
+        output_columns[action.rename] = values.alias(action.rename) if isinstance(values, pl.Series) else pl.Series(action.rename, values.tolist())
     result = target_df.with_columns(
         [output_columns[action.rename] for action in column_actions]
     )
