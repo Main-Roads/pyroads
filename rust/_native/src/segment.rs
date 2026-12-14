@@ -34,11 +34,6 @@ pub(crate) fn key_ranks(keys: &[Vec<&Column>]) -> Result<Vec<Ranks>, String> {
         .collect()
 }
 
-/// One column's codes over every part, concatenated.
-fn joined(ranks: &Ranks) -> Vec<u32> {
-    ranks.parts.concat()
-}
-
 struct Measures<'a> {
     slk_from: std::borrow::Cow<'a, [f64]>,
     slk_to: std::borrow::Cow<'a, [f64]>,
@@ -347,7 +342,12 @@ pub(crate) fn cross_sections_frame<'py>(
 /// the two tables stacked (the first `n_first` belong to the first). Events
 /// are ordered by true measure, then row position, then type; at the same
 /// position the first segmentation's start comes first and its end last.
-fn overlay_group(rows: &[usize], n_first: usize, measures: [&Measures; 2]) -> OverlayRows {
+fn overlay_group(
+    rows: &[usize],
+    n_first: usize,
+    measures: [&Measures; 2],
+    output: &mut OverlayRows,
+) {
     // Buckets preserve input order. Validation makes the alternating start
     // and end events on each side an already sorted stream.
     let split = rows.partition_point(|&row| row < n_first);
@@ -386,7 +386,7 @@ fn overlay_group(rows: &[usize], n_first: usize, measures: [&Measures; 2]) -> Ov
         cursor[part] += 1;
         (measure, slk, part, position)
     });
-    OverlayRows::sweep(events)
+    output.sweep(events);
 }
 
 struct OverlayOutput {
@@ -408,16 +408,16 @@ fn run_overlay(
     let keys: Vec<Vec<&Column>> = (0..n_keys)
         .map(|key| vec![&first[key], &second[key]])
         .collect();
-    let ranks = key_ranks(&keys)?;
+    let ranks: Vec<_> = key_ranks(&keys)?
+        .into_iter()
+        .map(|rank| (rank.parts.concat(), rank.n))
+        .collect();
     let n_first = measures[0].true_from.len();
-    let stacked: Vec<Vec<u32>> = ranks.iter().map(joined).collect();
-    let codes: Vec<(&[u32], u32)> = stacked
+    let codes: Vec<(&[u32], u32)> = ranks
         .iter()
-        .zip(&ranks)
-        .map(|(codes, ranks)| (codes.as_slice(), ranks.n))
+        .map(|(codes, n)| (codes.as_slice(), *n))
         .collect();
     let (groups, n_groups) = encode::combine_ranks(&codes, MissingRank::Drop)?;
-    drop(stacked);
     drop(ranks);
     for (part, measures) in measures.iter().enumerate() {
         let part_codes = if part == 0 {
@@ -435,46 +435,48 @@ fn run_overlay(
     let buckets = Buckets::new(&groups, n_groups as usize);
     drop(groups);
     let total = buckets.rows.len();
-    if buckets.len() == 1 {
-        let rows = overlay_group(&buckets.rows, n_first, [&measures[0], &measures[1]]);
-        let key_row = vec![buckets.rows.first().copied().unwrap_or(0) as i64; rows.true_from.len()];
-        return Ok(Ok(OverlayOutput { rows, key_row }));
+    // A gap in either input can introduce an extra boundary. Reserve for
+    // distinct endpoints on each side, without doubling all seven columns
+    // when the output just exceeds the number of input rows.
+    let mut capacity = total;
+    for group in 0..buckets.len() {
+        let rows = buckets.group(group);
+        let split = rows.partition_point(|&row| row < n_first);
+        for (side, offset, m) in [
+            (&rows[..split], 0, &measures[0]),
+            (&rows[split..], n_first, &measures[1]),
+        ] {
+            capacity += side
+                .windows(2)
+                .filter(|pair| m.true_to[pair[0] - offset] != m.true_from[pair[1] - offset])
+                .count();
+        }
+        capacity += usize::from(split > 0 && split < rows.len());
     }
+    crate::output_length::<f64>(capacity, 1)?;
     let mut output = OverlayOutput {
         rows: OverlayRows {
-            true_from: Vec::with_capacity(total),
-            true_to: Vec::with_capacity(total),
-            slk_from: Vec::with_capacity(total),
-            slk_to: Vec::with_capacity(total),
-            original_index: Vec::with_capacity(total),
-            additional_index: Vec::with_capacity(total),
+            true_from: Vec::with_capacity(capacity),
+            true_to: Vec::with_capacity(capacity),
+            slk_from: Vec::with_capacity(capacity),
+            slk_to: Vec::with_capacity(capacity),
+            original_index: Vec::with_capacity(capacity),
+            additional_index: Vec::with_capacity(capacity),
         },
-        key_row: Vec::with_capacity(total),
+        key_row: Vec::with_capacity(capacity),
     };
-    for batch in batches(&buckets) {
-        let results = collect_indexed(batch.len(), parallel_groups(batch.len(), total), |index| {
-            let rows = buckets.group(batch.start + index);
-            let out = overlay_group(rows, n_first, [&measures[0], &measures[1]]);
-            (out, rows.first().copied().unwrap_or(0) as i64)
-        });
-        // When the last batch crosses capacity, grow to its exact size
-        // rather than doubling all seven large arrays.
-        if batch.end == buckets.len() {
-            let remaining = results.iter().map(|(rows, _)| rows.true_from.len()).sum();
-            output.rows.true_from.reserve_exact(remaining);
-            output.rows.true_to.reserve_exact(remaining);
-            output.rows.slk_from.reserve_exact(remaining);
-            output.rows.slk_to.reserve_exact(remaining);
-            output.rows.original_index.reserve_exact(remaining);
-            output.rows.additional_index.reserve_exact(remaining);
-            output.key_row.reserve_exact(remaining);
-        }
-        for (rows, key_row) in results {
-            output
-                .key_row
-                .extend(std::iter::repeat_n(key_row, rows.true_from.len()));
-            output.rows.append(rows);
-        }
+    for group in 0..buckets.len() {
+        let rows = buckets.group(group);
+        overlay_group(
+            rows,
+            n_first,
+            [&measures[0], &measures[1]],
+            &mut output.rows,
+        );
+        output.key_row.resize(
+            output.rows.true_from.len(),
+            rows.first().copied().unwrap_or(0) as i64,
+        );
     }
     Ok(Ok(output))
 }
@@ -485,15 +487,15 @@ type OverlayResult = (
     Py<PyArray1<f64>>,
     Py<PyArray1<f64>>,
     Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<i64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
     Py<PyArray1<i64>>,
 );
 
 /// `split_rows_by_segmentation` in one call. Each table holds the keys, then
 /// SLK from/to and true from/to. Returns the first failed check (part 0 or
 /// 1), or `None` and `(true_from, true_to, slk_from, slk_to, original,
-/// additional, key_row)`: row positions in each table (-1 for none), and a
+/// additional, key_row)`: row positions in each table (NaN for none), and a
 /// stacked row position (first table, then second) with the row's keys.
 #[pyfunction]
 #[pyo3(signature = (first, second, n_keys, relax_slk_checks, n_threads = 0))]

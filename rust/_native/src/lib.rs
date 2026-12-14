@@ -141,10 +141,11 @@ struct OverlayRows {
     true_to: Vec<f64>,
     slk_from: Vec<f64>,
     slk_to: Vec<f64>,
-    original_index: Vec<i64>,
-    additional_index: Vec<i64>,
+    original_index: Vec<f64>,
+    additional_index: Vec<f64>,
 }
 
+#[cfg(test)]
 impl OverlayRows {
     fn append(&mut self, other: OverlayRows) {
         self.true_from.extend(other.true_from);
@@ -173,7 +174,8 @@ impl OverlayEvents<'_> {
     /// Sweep events `start..end` and emit one row per interval covered by
     /// either segmentation.
     fn sweep(&self, start: usize, end: usize) -> OverlayRows {
-        OverlayRows::sweep((start..end).map(|i| {
+        let mut rows = OverlayRows::default();
+        rows.sweep((start..end).map(|i| {
             (
                 self.measure_true[i],
                 self.measure_slk[i],
@@ -184,21 +186,13 @@ impl OverlayEvents<'_> {
                     -1
                 },
             )
-        }))
+        }));
+        rows
     }
 }
 
 impl OverlayRows {
-    fn sweep(events: impl Iterator<Item = (f64, f64, usize, i64)>) -> Self {
-        let capacity = events.size_hint().0 / 2;
-        let mut rows = OverlayRows {
-            true_from: Vec::with_capacity(capacity),
-            true_to: Vec::with_capacity(capacity),
-            slk_from: Vec::with_capacity(capacity),
-            slk_to: Vec::with_capacity(capacity),
-            original_index: Vec::with_capacity(capacity),
-            additional_index: Vec::with_capacity(capacity),
-        };
+    fn sweep(&mut self, events: impl Iterator<Item = (f64, f64, usize, i64)>) {
         let mut active = [-1_i64; 2];
         let mut last_true = 0.0;
         let mut last_slk = 0.0;
@@ -208,19 +202,19 @@ impl OverlayRows {
                 && current_slk - last_slk > 0.0
                 && (active[0] >= 0 || active[1] >= 0)
             {
-                rows.true_from.push(last_true);
-                rows.true_to.push(current_true);
-                rows.slk_from.push(last_slk);
-                rows.slk_to.push(current_slk);
-                rows.original_index.push(active[0]);
-                rows.additional_index.push(active[1]);
+                self.true_from.push(last_true);
+                self.true_to.push(current_true);
+                self.slk_from.push(last_slk);
+                self.slk_to.push(current_slk);
+                let index = |row: i64| if row < 0 { f64::NAN } else { row as f64 };
+                self.original_index.push(index(active[0]));
+                self.additional_index.push(index(active[1]));
             }
 
             active[part] = position;
             last_true = current_true;
             last_slk = current_slk;
         }
-        rows
     }
 }
 
@@ -941,8 +935,12 @@ mod tests {
         assert_eq!(row_offsets, vec![0, 3, 4]);
         assert_eq!(rows.true_from, vec![0.0, 1.0, 2.0, 5.0]);
         assert_eq!(rows.true_to, vec![1.0, 2.0, 3.0, 6.0]);
-        assert_eq!(rows.original_index, vec![0, 0, -1, 1]);
-        assert_eq!(rows.additional_index, vec![-1, 0, 0, -1]);
+        assert_eq!(&rows.original_index[..2], &[0.0, 0.0]);
+        assert!(rows.original_index[2].is_nan());
+        assert_eq!(rows.original_index[3], 1.0);
+        assert!(rows.additional_index[0].is_nan());
+        assert_eq!(&rows.additional_index[1..3], &[0.0, 0.0]);
+        assert!(rows.additional_index[3].is_nan());
     }
 
     #[test]

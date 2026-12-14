@@ -45,6 +45,14 @@ def test_empty_polars_split_keeps_column_types():
     assert result.schema["a"] == pl.Float64
 
 
+def test_polars_overlay_gathers_keys_from_either_side_in_sorted_order():
+    left = pl.from_pandas(_lanes(["B"] * 4).iloc[:1])
+    right = pl.from_pandas(_lanes(["A", "C", "C", "C"]).iloc[:2])
+    result = segmenter.split_rows_by_segmentation(left, right, ["road"], *MEASURES, "a", "b")
+    assert result.select("road", "a", "b").rows() == [("A", None, 0.0), ("B", 0.0, None), ("C", None, 1.0)]
+    assert result.schema["a"] == result.schema["b"] == pl.Float64
+
+
 def test_polars_checks_name_the_failing_group():
     frame = pl.DataFrame({"road": ["A", "B", "B"], "true_from": [0.0, 0.0, 0.5], "true_to": [1.0, 1.0, 2.0]})
     with pytest.raises(ValueError, match=r"not disjoint intervals for the group \['road'\]:B"):

@@ -453,7 +453,12 @@ pub(crate) fn combine_ranks(
     };
     let (mut combined, mut n) = mapped(first, *n_first);
     for (codes, n_codes) in rest {
-        let (next, width) = mapped(codes, *n_codes);
+        let (next, width) = if missing == MissingRank::Drop {
+            (Cow::Borrowed(*codes), *n_codes as u64)
+        } else {
+            let (values, width) = mapped(codes, *n_codes);
+            (Cow::Owned(values), width)
+        };
         let compound = |current: u32, value: u32| -> Option<u64> {
             (current != NONE && value != NONE).then(|| current as u64 * width + value as u64)
         };
@@ -461,7 +466,7 @@ pub(crate) fn combine_ranks(
         if span <= (4 * rows as u64).max(1 << 20) && span <= u32::MAX as u64 {
             // Few possible combinations: mark the ones present, then number them.
             let mut dense = vec![u32::MAX; span as usize];
-            for (&current, &value) in combined.iter().zip(&next) {
+            for (&current, &value) in combined.iter().zip(next.iter()) {
                 if let Some(key) = compound(current, value) {
                     dense[key as usize] = 0;
                 }
@@ -473,20 +478,20 @@ pub(crate) fn combine_ranks(
                     count += 1;
                 }
             }
-            for (current, &value) in combined.iter_mut().zip(&next) {
+            for (current, &value) in combined.iter_mut().zip(next.iter()) {
                 *current = compound(*current, value).map_or(NONE, |key| dense[key as usize]);
             }
             n = count as u64;
         } else {
             let mut keys: Vec<u64> = combined
                 .iter()
-                .zip(&next)
+                .zip(next.iter())
                 .filter_map(|(&current, &value)| compound(current, value))
                 .collect();
             keys.sort_unstable();
             keys.dedup();
             cardinality(keys.len())?;
-            for (current, &value) in combined.iter_mut().zip(&next) {
+            for (current, &value) in combined.iter_mut().zip(next.iter()) {
                 *current = compound(*current, value).map_or(NONE, |key| {
                     keys.binary_search(&key).expect("every key was collected") as u32
                 });
