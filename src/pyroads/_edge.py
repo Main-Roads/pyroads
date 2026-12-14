@@ -13,6 +13,7 @@ from typing import Any, Literal, Optional, Sequence
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 FrameKind = Literal["pandas", "polars"]
 
@@ -103,9 +104,30 @@ def gather(series: Any, rows: np.ndarray) -> Any:
     dtype = series.dtype
     if isinstance(dtype, np.dtype) and dtype.kind != "O":
         return series.to_numpy()[rows]
+    if isinstance(dtype, pd.CategoricalDtype):
+        decoded = _decode_categories(series, rows)
+        if decoded is not None:
+            return decoded
     is_object = isinstance(dtype, np.dtype) and dtype.kind == "O"
     if is_object or (isinstance(dtype, pd.StringDtype) and dtype.na_value is np.nan):
         taken = series.take(rows).reset_index(drop=True)
         return taken.infer_objects() if is_object else taken
     values = series.to_numpy()[rows]
     return pd.Series(values).infer_objects() if values.dtype == object else values
+
+
+def _decode_categories(series: Any, rows: np.ndarray) -> Optional[Any]:
+    """Categories at ``rows`` decoded through Arrow, when they are text that
+    pandas keeps as Arrow strings; ``None`` otherwise."""
+    categories = series.cat.categories
+    target = pd.Series(np.asarray(categories, dtype=object)).infer_objects().dtype
+    if not (isinstance(target, pd.StringDtype) and target.storage == "pyarrow"):
+        return None
+    codes = series.cat.codes.to_numpy()[rows]
+    missing = codes < 0
+    if len(codes) == 0 or missing.all():
+        return None
+    values = pc.take(
+        pa.array(categories.to_numpy(dtype=object), type=pa.large_string()), pa.array(codes, mask=missing)
+    )
+    return pd.Series(pd.array(values, dtype=target))

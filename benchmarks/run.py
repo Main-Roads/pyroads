@@ -10,10 +10,18 @@ call is made, then:
   ``peak_mib`` is the peak RSS during that call minus the RSS just before it,
   so it includes the output.
 
+Input kinds: ``pandas`` (Arrow-backed strings on pandas 3), ``polars``,
+``object`` (pandas with Python-object strings) and ``category`` (pandas
+with categorical strings). ``--scale`` multiplies the number of groups
+(roads), so ``--scale 0.0005`` gives the small, single-group cases.
+
 Usage::
 
     uv run python benchmarks/run.py                       # all workloads
     uv run python benchmarks/run.py --only merge split    # a subset
+    uv run python benchmarks/run.py --kinds pandas object category polars
+    uv run python benchmarks/run.py --scale 0.0005        # small inputs
+    uv run python benchmarks/run.py --import-time
     uv run python benchmarks/run.py --save out.json
     uv run python benchmarks/run.py --compare benchmarks/baseline-0.9.1.json
 """
@@ -36,9 +44,17 @@ import numpy as np
 
 WORKLOADS = ["merge", "split", "segment", "xsec", "maxlen", "mcv", "make_segments", "stretch", "get_segments_gcd"]
 KINDS = ["pandas", "polars"]
+ALL_KINDS = ["pandas", "polars", "object", "category"]
+SCALE = float(os.environ.get("PYROADS_BENCH_SCALE", "1"))
+_built: list = []
+
+
+def _roads(count: int) -> int:
+    return max(1, round(count * SCALE))
 
 
 def _network(rng: np.random.Generator, roads: int, rows: int, step: float) -> Dict[str, Any]:
+    roads = _roads(roads)
     road = np.repeat(np.array([f"H{i:04d}" for i in range(roads)]), rows)
     cwy = np.where(rng.random(roads * rows) < 0.5, "L", "R")
     start = np.tile(np.arange(rows) * step, roads)
@@ -56,10 +72,18 @@ def _frame(kind: str, columns: Dict[str, Any]) -> Any:
     if kind == "polars":
         import polars as pl
 
-        return pl.DataFrame(columns)
-    import pandas as pd
+        frame = pl.DataFrame(columns)
+    else:
+        import pandas as pd
 
-    return pd.DataFrame(columns)
+        frame = pd.DataFrame(columns)
+        text = [name for name, values in columns.items() if np.asarray(values).dtype.kind == "U"]
+        if kind == "object":
+            frame = frame.astype({name: object for name in text})
+        elif kind == "category":
+            frame = frame.astype({name: "category" for name in text})
+    _built.append(frame)
+    return frame
 
 
 def build(workload: str, kind: str) -> Tuple[Callable[[], Any], int]:
@@ -172,7 +196,8 @@ def _rows(result: Any) -> int:
 
 
 def measure(workload: str, kind: str, repeats: int) -> Dict[str, Any]:
-    call, rows_in = build(workload, kind)
+    call, _ = build(workload, kind)
+    rows_in = sum(len(frame) for frame in _built)
     call()
     times = []
     for _ in range(repeats):
@@ -216,7 +241,9 @@ def _environment() -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", nargs="*", default=WORKLOADS, choices=WORKLOADS)
-    parser.add_argument("--kinds", nargs="*", default=KINDS, choices=KINDS)
+    parser.add_argument("--kinds", nargs="*", default=KINDS, choices=ALL_KINDS)
+    parser.add_argument("--scale", type=float, default=SCALE, help="multiply the number of groups (roads)")
+    parser.add_argument("--import-time", action="store_true", help="also time `import pyroads` in fresh processes")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--save", type=Path)
     parser.add_argument("--compare", type=Path)
@@ -228,10 +255,11 @@ def main() -> None:
         return
 
     results = []
+    environment = {**os.environ, "PYROADS_BENCH_SCALE": str(args.scale)}
     for workload in args.only:
         for kind in args.kinds:
             command = [sys.executable, __file__, "--child", workload, kind, "--repeats", str(args.repeats)]
-            completed = subprocess.run(command, capture_output=True, text=True)
+            completed = subprocess.run(command, capture_output=True, text=True, env=environment)
             if completed.returncode != 0:
                 error = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "failed"
                 results.append({"workload": workload, "kind": kind, "error": error})
@@ -241,21 +269,41 @@ def main() -> None:
     baseline = {}
     if args.compare:
         baseline = {(row["workload"], row["kind"]): row for row in json.loads(args.compare.read_text())["results"]}
-    print(f"{'workload':18s} {'kind':7s} {'rows in':>10s} {'rows out':>10s} {'median ms':>10s} {'iqr':>7s} {'peak MiB':>9s}")
+    print(f"{'workload':18s} {'kind':8s} {'rows in':>10s} {'rows out':>10s} {'median ms':>10s} {'iqr':>7s} {'peak MiB':>9s}")
     for row in results:
         if "error" in row:
-            print(f"{row['workload']:18s} {row['kind']:7s} error: {row['error']}")
+            print(f"{row['workload']:18s} {row['kind']:8s} error: {row['error']}")
             continue
         line = (
-            f"{row['workload']:18s} {row['kind']:7s} {row['rows_in']:>10,} {row['rows_out']:>10,} "
+            f"{row['workload']:18s} {row['kind']:8s} {row['rows_in']:>10,} {row['rows_out']:>10,} "
             f"{row['median_ms']:>10.1f} {row['iqr_ms']:>7.1f} {row['peak_mib']:>9.1f}"
         )
         old = baseline.get((row["workload"], row["kind"]))
         if old and "error" not in old:
             line += f"   time x{row['median_ms'] / old['median_ms']:.2f}  peak {row['peak_mib'] - old['peak_mib']:+.1f} MiB"
         print(line)
+    report: Dict[str, Any] = {"environment": {**_environment(), "scale": args.scale}, "results": results}
+    if args.import_time:
+        report["import_ms"] = _import_ms(args.repeats)
+        old = json.loads(args.compare.read_text()).get("import_ms") if args.compare else None
+        print(f"import pyroads: {report['import_ms']:.1f} ms" + (f"   x{report['import_ms'] / old:.2f}" if old else ""))
     if args.save:
-        args.save.write_text(json.dumps({"environment": _environment(), "results": results}, indent=2) + "\n")
+        args.save.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def _import_ms(repeats: int) -> float:
+    """Median wall time of `import pyroads` in a fresh interpreter."""
+    times = []
+    for _ in range(max(repeats, 3)):
+        start = time.perf_counter()
+        subprocess.run([sys.executable, "-c", "import pyroads"], check=True)
+        times.append(time.perf_counter() - start)
+    baseline = []
+    for _ in range(max(repeats, 3)):
+        start = time.perf_counter()
+        subprocess.run([sys.executable, "-c", "pass"], check=True)
+        baseline.append(time.perf_counter() - start)
+    return (statistics.median(times) - statistics.median(baseline)) * 1e3
 
 
 if __name__ == "__main__":

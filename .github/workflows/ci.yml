@@ -48,6 +48,30 @@ jobs:
       - name: Run Pyright
         run: uv run pyright src
 
+  benchmark:
+    # Advisory: shared runners are too noisy to gate on; compare same-host
+    # runs locally before a release (see benchmarks/run.py).
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --extra dev --extra polars
+      - name: Benchmark (full size)
+        run: uv run python benchmarks/run.py --repeats 3 --kinds pandas object category polars --import-time --save benchmark-full.json
+      - name: Benchmark (small inputs)
+        run: uv run python benchmarks/run.py --repeats 5 --scale 0.0005 --kinds pandas object category polars --save benchmark-small.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: benchmark-*.json
+
   wheels:
     runs-on: ${{ matrix.platform.runner }}
     strategy:

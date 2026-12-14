@@ -361,33 +361,18 @@ The package currently has no dedicated `pyroads` console command. The
 supported command-line developer tools are the repository scripts and standard
 Python tooling.
 
-Run the segmenter benchmark:
+Time and peak memory of every public workload, each in a fresh process, for
+pandas, Polars, `object` and `category` inputs, at full size and small:
 
 ```bash
-uv run python examples/segmenter/benchmark.py --repeats 7
+uv run python benchmarks/run.py --kinds pandas object category polars --import-time
+uv run python benchmarks/run.py --scale 0.0005 --kinds pandas object category polars
+uv run python benchmarks/run.py --save after.json --compare before.json
 ```
 
-It prints JSON timing and output-row data for category segmentation, overlay,
-cross-sections, and maximum-length splitting.
-
-Run the merge benchmark with synthetic data:
-
-```bash
-uv run python examples/merge/compare_merges.py \
-	--targets 5000 \
-	--data 15000 \
-	--groups 5 \
-	--repeats 5
-```
-
-The merge benchmark can also compare CSV inputs:
-
-```bash
-uv run python examples/merge/compare_merges.py \
-	--target-file target.csv \
-	--data-file data.csv \
-	--repeats 5
-```
+Compare runs from the same machine only; `benchmarks/baseline-0.9.1.json`
+records 0.9.1 on the machine that wrote it. CI runs the harness as an
+advisory job and uploads the results.
 
 Compare pandas and Polars inputs for the same merge:
 
