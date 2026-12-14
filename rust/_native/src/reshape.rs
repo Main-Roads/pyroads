@@ -273,87 +273,67 @@ mod tests {
 /// over the repeated rows. Missing values are NaN. Segment `s` is rows
 /// `offsets[s]..offsets[s + 1]`. Sums use pandas' compensated summation, in
 /// row order, so they match it exactly.
-#[derive(Default)]
-struct Reductions {
-    sum: Vec<f64>,
-    valid: Vec<i64>,
-    min: Vec<f64>,
-    max: Vec<f64>,
-    first: Vec<f64>,
-    last: Vec<f64>,
-}
-
-fn reduce_repeated(values: &[f64], counts: &[i64], offsets: &[usize]) -> Reductions {
+fn reduce_repeated(
+    values: &[f64],
+    counts: &[i64],
+    offsets: &[usize],
+    reducer: &str,
+) -> Result<Vec<f64>, String> {
     let segments = offsets.len().saturating_sub(1);
-    let one = |segment: usize| {
-        let (mut sum, mut compensation, mut valid) = (0.0_f64, 0.0_f64, 0_i64);
-        let (mut min, mut max, mut first, mut last) = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-        for row in offsets[segment]..offsets[segment + 1] {
-            let value = values[row];
-            if value.is_nan() {
-                continue;
-            }
-            for _ in 0..counts[row] {
-                let y = value - compensation;
-                let t = sum + y;
-                compensation = t - sum - y;
-                if compensation.is_nan() {
-                    // An infinity: pandas resets the compensation (GH#50367).
-                    compensation = 0.0;
-                }
-                sum = t;
-            }
-            valid += counts[row];
-            if counts[row] > 0 {
-                if first.is_nan() {
-                    first = value;
-                }
-                last = value;
-                min = if min.is_nan() || value < min {
-                    value
-                } else {
-                    min
-                };
-                max = if max.is_nan() || value > max {
-                    value
-                } else {
-                    max
-                };
-            }
-        }
-        (sum, valid, min, max, first, last)
+    let rows = |segment: usize| {
+        (offsets[segment]..offsets[segment + 1]).filter(|&i| counts[i] > 0 && !values[i].is_nan())
     };
-    let results: Vec<_> = map_output(segments, one);
-    let mut out = Reductions::default();
-    for (sum, valid, min, max, first, last) in results {
-        out.sum.push(sum);
-        out.valid.push(valid);
-        out.min.push(min);
-        out.max.push(max);
-        out.first.push(first);
-        out.last.push(last);
-    }
-    out
+    Ok(match reducer {
+        "sum" => map_output(segments, |segment| {
+            let (mut sum, mut compensation) = (0.0_f64, 0.0_f64);
+            for row in rows(segment) {
+                for _ in 0..counts[row] {
+                    let y = values[row] - compensation;
+                    let t = sum + y;
+                    compensation = t - sum - y;
+                    if compensation.is_nan() {
+                        // An infinity: pandas resets the compensation (GH#50367).
+                        compensation = 0.0;
+                    }
+                    sum = t;
+                }
+            }
+            sum
+        }),
+        "first" => map_output(segments, |s| rows(s).next().map_or(f64::NAN, |i| values[i])),
+        "last" => map_output(segments, |s| {
+            rows(s).next_back().map_or(f64::NAN, |i| values[i])
+        }),
+        "min" => map_output(segments, |s| {
+            rows(s)
+                .map(|i| values[i])
+                .reduce(|a, b| if b < a { b } else { a })
+                .unwrap_or(f64::NAN)
+        }),
+        "max" => map_output(segments, |s| {
+            rows(s)
+                .map(|i| values[i])
+                .reduce(|a, b| if b > a { b } else { a })
+                .unwrap_or(f64::NAN)
+        }),
+        _ => return Err(format!("unknown repeated reducer: {reducer}")),
+    })
 }
 
-type ReductionsResult = (
-    Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-);
+#[test]
+fn extrema_skip_virtual_cells() {
+    let result = reduce_repeated(&[f64::NAN, 5.0, 4.0], &[1, i64::MAX, 2], &[0, 3], "max").unwrap();
+    assert_eq!(result, [5.0]);
+}
 
-/// `(sum, count, min, max, first, last)` per segment of `values` repeated
-/// `counts` times; see `Reductions`.
 #[pyfunction]
 pub(crate) fn repeated_reductions<'py>(
     py: Python<'py>,
     values: PyReadonlyArray1<'py, f64>,
     counts: PyReadonlyArray1<'py, i64>,
     offsets: PyReadonlyArray1<'py, i64>,
-) -> PyResult<ReductionsResult> {
+    reducers: Vec<String>,
+) -> PyResult<Vec<Py<PyArray1<f64>>>> {
     let values = values.as_slice()?;
     let counts = counts.as_slice()?;
     let offsets: Vec<usize> = offsets
@@ -368,16 +348,20 @@ pub(crate) fn repeated_reductions<'py>(
         return Err(value_error("counts and offsets must describe the values"));
     }
     let out = py
-        .detach(|| with_threads(0, || reduce_repeated(values, counts, &offsets)))
+        .detach(|| {
+            with_threads(0, || {
+                reducers
+                    .iter()
+                    .map(|reducer| reduce_repeated(values, counts, &offsets, reducer))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+        })
+        .map_err(value_error)?
         .map_err(value_error)?;
-    Ok((
-        PyArray1::from_vec(py, out.sum).unbind(),
-        PyArray1::from_vec(py, out.valid).unbind(),
-        PyArray1::from_vec(py, out.min).unbind(),
-        PyArray1::from_vec(py, out.max).unbind(),
-        PyArray1::from_vec(py, out.first).unbind(),
-        PyArray1::from_vec(py, out.last).unbind(),
-    ))
+    Ok(out
+        .into_iter()
+        .map(|values| PyArray1::from_vec(py, values).unbind())
+        .collect())
 }
 
 /// One side of an interval merge: grid cells of each row, keyed for matching.
