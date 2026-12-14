@@ -9,6 +9,7 @@ use rayon::prelude::*;
 mod arrow_io;
 mod checks;
 mod encode;
+mod homogeneous;
 mod segment;
 
 #[cfg(test)]
@@ -1893,15 +1894,41 @@ fn fixed_segment_rows<'py>(
     ))
 }
 
-fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
+/// Buffers reused by `optimal_bisection_positions` on each thread, so deep
+/// bisections do not allocate (and fault in) fresh row-sized vectors.
+#[derive(Default)]
+struct BisectScratch {
+    left: Vec<f64>,
+    right: Vec<f64>,
+    right_sum: Vec<f64>,
+    right_square_sum: Vec<f64>,
+    objective: Vec<f64>,
+}
+
+thread_local! {
+    static BISECT_SCRATCH: std::cell::RefCell<BisectScratch> =
+        std::cell::RefCell::new(BisectScratch::default());
+}
+
+/// Add the cumulative P (or Q) statistic of `data` at each split to `total`
+/// (`data.len() - 1` values).
+fn add_cumulative_statistic(
+    data: &[f64],
+    q_statistic: bool,
+    total: &mut [f64],
+    right_sum: &mut Vec<f64>,
+    right_square_sum: &mut Vec<f64>,
+) {
     if data.len() < 2 {
-        return Vec::new();
+        return;
     }
     let n = data.len() - 1;
     // Right-hand sums need a backward pass; left-hand sums are accumulated
     // in the forward pass that evaluates the statistic, in the same order.
-    let mut right_sum = vec![0.0; n];
-    let mut right_square_sum = vec![0.0; n];
+    right_sum.clear();
+    right_sum.resize(n, 0.0);
+    right_square_sum.clear();
+    right_square_sum.resize(n, 0.0);
     let mut sum = 0.0;
     let mut square_sum = 0.0;
     for index in (0..n).rev() {
@@ -1911,7 +1938,6 @@ fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
         right_sum[index] = sum;
         right_square_sum[index] = square_sum;
     }
-    let mut result = Vec::with_capacity(n);
     let mut left_sum = 0.0;
     let mut left_square_sum = 0.0;
     if q_statistic {
@@ -1923,11 +1949,10 @@ fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
             left_square_sum += data[index] * data[index];
             let left_n = (index + 1) as f64;
             let right_n = (n - index) as f64;
-            result.push(
-                1.0 - ((left_square_sum - left_sum * left_sum / left_n)
+            total[index] += 1.0
+                - ((left_square_sum - left_sum * left_sum / left_n)
                     + (right_square_sum[index] - right_sum[index] * right_sum[index] / right_n))
-                    / denominator,
-            );
+                    / denominator;
         }
     } else {
         for index in 0..n {
@@ -1943,19 +1968,9 @@ fn cumulative_statistic(data: &[f64], q_statistic: bool) -> Vec<f64> {
                     * right_n
                     / (right_n - 1.0))
                     .sqrt();
-            result.push((left + right) / 2.0);
+            total[index] += (left + right) / 2.0;
         }
     }
-    result
-}
-
-fn cumulative_statistics(rows: &[&[f64]], q_statistic: bool) -> Vec<Vec<f64>> {
-    let n_values = rows.first().map_or(0, |row| row.len());
-    collect_indexed(
-        rows.len(),
-        rows.len() > 1 && rows.len() * n_values >= PARALLEL_MIN_ELEMENTS,
-        |variable| cumulative_statistic(rows[variable], q_statistic),
-    )
 }
 
 /// Rows of a row-major `(n_rows, n_values)` matrix, restricted to `start..end`.
@@ -1979,68 +1994,83 @@ fn optimal_bisection_positions(
     q_statistic: bool,
     maximize: bool,
 ) -> Vec<usize> {
-    let n_values = lengths.len();
-    let mut left = vec![0.0; n_values];
-    let mut right = vec![0.0; n_values];
-    let mut total = 0.0;
-    for index in 0..n_values {
-        total += lengths[index];
-        left[index] = total;
-    }
-    total = 0.0;
-    for index in (0..n_values).rev() {
-        total += lengths[index];
-        right[index] = total;
-    }
-
-    // Match the existing Python mask expansion: a split is retained only when
-    // its three-position neighborhood contains no invalid boundary.
-    let mut k_mask = vec![0_u8; n_values];
-    for index in 0..n_values {
-        let start = index.saturating_sub(1);
-        let end = (index + 1).min(n_values - 1);
-        if (start..=end).all(|neighbor| {
-            left[neighbor] > minimum_segment_length && right[neighbor] > minimum_segment_length
-        }) {
-            k_mask[index] = 1;
+    BISECT_SCRATCH.with(|scratch| {
+        let scratch = &mut *scratch.borrow_mut();
+        let n_values = lengths.len();
+        let (left, right) = (&mut scratch.left, &mut scratch.right);
+        left.clear();
+        left.resize(n_values, 0.0);
+        right.clear();
+        right.resize(n_values, 0.0);
+        let mut total = 0.0;
+        for index in 0..n_values {
+            total += lengths[index];
+            left[index] = total;
         }
-    }
-
-    let n_variables = rows.len();
-    let k: Vec<usize> = k_mask
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &valid)| if valid != 0 { Some(index) } else { None })
-        .collect();
-    if k.is_empty() {
-        return Vec::new();
-    }
-
-    let statistics = cumulative_statistics(rows, q_statistic);
-    let mut objective = Vec::with_capacity(k.len().saturating_sub(1));
-    for &index in k.iter().filter(|&&index| index > 0) {
-        let mut sum = 0.0;
-        for values in &statistics {
-            sum += values[index - 1];
+        total = 0.0;
+        for index in (0..n_values).rev() {
+            total += lengths[index];
+            right[index] = total;
         }
-        objective.push(sum / n_variables as f64);
-    }
-    let best = if maximize {
-        objective.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-    } else {
-        objective.iter().copied().fold(f64::INFINITY, f64::min)
-    };
-    objective
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &value)| {
-            if value == best {
-                Some(index + k[0])
-            } else {
-                None
+
+        // Match the existing Python mask expansion: a split is retained only
+        // when its three-position neighborhood contains no invalid boundary.
+        let fits = |index: usize| {
+            left[index] > minimum_segment_length && right[index] > minimum_segment_length
+        };
+        let valid = |index: usize| {
+            let start = index.saturating_sub(1);
+            let end = (index + 1).min(n_values - 1);
+            (start..=end).all(fits)
+        };
+        let Some(first) = (0..n_values).find(|&index| valid(index)) else {
+            return Vec::new();
+        };
+
+        // Sum the statistic over the variables in order, then average.
+        let objective = &mut scratch.objective;
+        objective.clear();
+        objective.resize(n_values.saturating_sub(1), 0.0);
+        for values in rows {
+            add_cumulative_statistic(
+                values,
+                q_statistic,
+                objective,
+                &mut scratch.right_sum,
+                &mut scratch.right_square_sum,
+            );
+        }
+        let n_variables = rows.len() as f64;
+        let candidates = || {
+            (first.max(1)..n_values)
+                .filter(|&index| valid(index))
+                .map(|index| (index, objective[index - 1] / n_variables))
+        };
+        let best = if maximize {
+            candidates()
+                .map(|(_, value)| value)
+                .fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            candidates()
+                .map(|(_, value)| value)
+                .fold(f64::INFINITY, f64::min)
+        };
+        // Positions are counted from the first valid split, as before.
+        let mut positions = Vec::new();
+        let mut rank = 0;
+        for index in first..n_values {
+            if !valid(index) {
+                continue;
             }
-        })
-        .collect()
+            if index > 0 && objective[index - 1] / n_variables == best {
+                positions.push(rank + first);
+            }
+            if index > 0 {
+                rank += 1;
+            }
+        }
+        positions
+    })
 }
 
 /// Inputs for bisecting rows until no segment is longer than the maximum.
@@ -2293,6 +2323,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(segment::check_measure, m)?)?;
     m.add_function(wrap_pyfunction!(segment::segment_ids_frame, m)?)?;
     m.add_function(wrap_pyfunction!(segment::max_length_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(homogeneous::homogeneous_rows, m)?)?;
+    m.add_class::<homogeneous::HomogeneousRows>()?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
