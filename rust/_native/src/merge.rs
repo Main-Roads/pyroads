@@ -289,8 +289,7 @@ struct OverlapIndex<'a> {
 }
 
 impl<'a> OverlapIndex<'a> {
-    fn new(data_starts: &'a [f64], data_ends: &'a [f64]) -> Self {
-        let mut order: Vec<usize> = (0..data_ends.len()).collect();
+    fn new(data_starts: &[f64], data_ends: &'a [f64], mut order: Vec<usize>) -> Self {
         order.sort_unstable_by(|&left, &right| {
             data_ends[left]
                 .partial_cmp(&data_ends[right])
@@ -366,7 +365,7 @@ fn find_overlaps(
     data_starts: &[f64],
     data_ends: &[f64],
 ) -> OverlapResult {
-    let index = OverlapIndex::new(data_starts, data_ends);
+    let index = OverlapIndex::new(data_starts, data_ends, (0..data_ends.len()).collect());
     let capacity = tgt_starts.len().saturating_mul(5).max(1000);
     let mut target_indices = Vec::with_capacity(capacity);
     let mut data_indices = Vec::with_capacity(capacity);
@@ -487,8 +486,8 @@ impl Labels<'_> {
     }
 }
 
-/// Only the measures are sorted. Use the shared permutation to read values
-/// and labels for actual matches, without copying entire feature columns.
+/// Targets are in group order. The overlap index holds original source
+/// positions, so no data column needs a reordered copy.
 struct GroupedMerge<'a> {
     target_starts: &'a [f64],
     target_ends: &'a [f64],
@@ -513,9 +512,7 @@ impl GroupedMerge<'_> {
             return Err("target start and end arrays must have matching lengths".into());
         }
         let n_values = self.original_indices.len();
-        if self.data_ends.len() != n_data
-            || self.data_order.map_or(n_values, <[usize]>::len) != n_data
-        {
+        if self.data_ends.len() != n_data || n_values != n_data {
             return Err("data interval and index arrays must have matching lengths".into());
         }
         if self.percentiles.len() != n_numeric
@@ -538,7 +535,11 @@ impl GroupedMerge<'_> {
             return Err("target and data offsets must describe the same groups".into());
         }
         check_offsets("target_offsets", self.target_offsets, n_targets)?;
-        check_offsets("data_offsets", self.data_offsets, n_data)
+        check_offsets(
+            "data_offsets",
+            self.data_offsets,
+            self.data_order.map_or(n_data, <[usize]>::len),
+        )
     }
 
     fn run(&self) -> (Vec<f64>, Vec<i64>) {
@@ -592,10 +593,11 @@ impl GroupedMerge<'_> {
         }
         let target_starts = &self.target_starts[target_first..target_last];
         let target_ends = &self.target_ends[target_first..target_last];
-        let index = OverlapIndex::new(
-            &self.data_starts[data_first..data_last],
-            &self.data_ends[data_first..data_last],
-        );
+        let order = match self.data_order {
+            Some(order) => order[data_first..data_last].to_vec(),
+            None => (data_first..data_last).collect(),
+        };
+        let index = OverlapIndex::new(self.data_starts, self.data_ends, order);
 
         // Each block finds and aggregates its targets' overlaps directly, so
         // the group's (target, data, overlap) pairs are never all held at once.
@@ -623,7 +625,7 @@ impl GroupedMerge<'_> {
                     target_starts[target],
                     target_ends[target],
                     |data_index, overlap| {
-                        rows.push(data_first + data_index);
+                        rows.push(data_index);
                         overlaps.push(overlap);
                     },
                 );
@@ -636,11 +638,6 @@ impl GroupedMerge<'_> {
                         rows.iter()
                             .map(|&row| self.data_ends[row] - self.data_starts[row]),
                     );
-                }
-                if let Some(order) = self.data_order {
-                    for row in &mut rows {
-                        *row = order[*row];
-                    }
                 }
                 if need_labels {
                     original.clear();
@@ -800,16 +797,14 @@ impl MergeInputs<'_> {
         let data_order = self.data_order.as_deref();
         let sorted_target_starts = gather(self.target_starts, target_order);
         let sorted_target_ends = gather(self.target_ends, target_order);
-        let sorted_data_starts = gather(self.data_starts, data_order);
-        let sorted_data_ends = gather(self.data_ends, data_order);
         let merge = GroupedMerge {
             target_starts: sorted_target_starts
                 .as_deref()
                 .unwrap_or(self.target_starts),
             target_ends: sorted_target_ends.as_deref().unwrap_or(self.target_ends),
             target_offsets: &self.target_offsets,
-            data_starts: sorted_data_starts.as_deref().unwrap_or(self.data_starts),
-            data_ends: sorted_data_ends.as_deref().unwrap_or(self.data_ends),
+            data_starts: self.data_starts,
+            data_ends: self.data_ends,
             data_offsets: &self.data_offsets,
             data_order,
             original_indices: self
