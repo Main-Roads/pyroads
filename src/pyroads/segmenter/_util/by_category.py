@@ -26,16 +26,10 @@ def _segment_ids(
     """
     kind = frames.kind_of(data)
     measures = [*measure_slk, *(measure_true or ())]
-    keys = None
-    if categories and all(frames.is_numeric(data, name) for name in measures):
-        try:
-            keys = frames.key_columns(kind, [data], categories, strict=True)[0]
-        except TypeError:
-            keys = None
-    if keys is None:
+    table = frames.segmentation_table(kind, data, categories, measures)
+    if table is None:
         return _segment_ids_by_sorting(data, kind, categories, measure_slk, measure_true)
-    table = frames.table(kind, [*keys, *frames.measure_columns(kind, data, measures)])
-    ids, order = native.segment_ids_frame(table, len(keys), measure_true is not None, _threads.resolve(n_jobs))
+    ids, order = native.segment_ids_frame(table, len(categories), measure_true is not None, _threads.resolve(n_jobs))
     if kind == "pandas":
         return pandas.Series(ids, index=data.index if len(order) == 0 else data.index[order])
     import polars as pl

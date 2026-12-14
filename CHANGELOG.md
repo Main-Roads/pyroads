@@ -66,6 +66,12 @@ segmentation keeps pandas length reductions where needed for numerical
 parity. Bisection borrows ordered Float64 variables and gathers other
 variables only when a split is needed.
 
+Overlay writes directly to the result columns, and maximum-length splitting
+sizes those columns before expanding segments in batches. Segmentation ranks
+single-dictionary categories in their declared order without hashing every
+row, and skips parallel key preparation for small frames. Pandas-only
+reshape calls no longer load Polars to detect the input type.
+
 Earlier development measurements, 0.9.1 -> 0.10.0, on one 12-core Linux
 machine (`benchmarks/run.py`). Peaks are warm RSS increases above live
 inputs, not allocated bytes; allocator reuse can give a zero increase.
