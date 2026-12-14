@@ -33,3 +33,32 @@ def test_summaries_on_a_one_metre_grid_do_not_stretch(monkeypatch):
     assert result[["START_SLK", "END_SLK"]].values.tolist() == [[0.0, 3.001]]
     assert result["v_size"].tolist() == [3001]
     assert result["v_mean"].iloc[0] == pd.Series([1.0] * 1000 + [2.0] * 1000 + [4.0] * 1001).mean()
+
+
+def _surfaces(surf):
+    return pd.DataFrame({
+        "road": ["A"] * 5,
+        "s": [0.0, 0.1, 0.2, 0.3, 0.4],
+        "e": [0.1, 0.2, 0.3, 0.4, 0.5],
+        "surf": surf,
+    })
+
+
+def test_missing_text_split_values_form_their_own_segment():
+    surf = pd.Series(["S", None, None, "S", "T"], dtype="str" if pd.__version__ >= "3" else object)
+    result = get_segments(_surfaces(surf), id_vars=["road"], start="s", end="e", split_at=["surf"])
+    assert result[["START_SLK", "END_SLK"]].values.tolist() == [[0.0, 0.1], [0.1, 0.3], [0.3, 0.4], [0.4, 0.5]]
+    assert result["surf"].isna().tolist() == [False, True, False, False]
+
+
+def test_missing_categorical_split_values_form_their_own_segment():
+    surf = pd.Categorical(["S", None, None, "S", "T"])
+    result = get_segments(_surfaces(surf), id_vars=["road"], start="s", end="e", split_at=["surf"])
+    assert len(result) == 4
+    assert result["surf"].isna().tolist() == [False, True, False, False]
+
+
+def test_a_real_minus_one_is_not_a_missing_value():
+    result = get_segments(_surfaces([1.0, -1.0, float("nan"), 1.0, 1.0]), id_vars=["road"], start="s", end="e", split_at=["surf"])
+    assert result["surf"].tolist()[:2] == [1.0, -1.0]
+    assert len(result) == 4

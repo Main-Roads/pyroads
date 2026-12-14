@@ -1,5 +1,6 @@
 from typing import Any, Dict, List, Optional, Union
 import numpy as np
+import pandas as pd
 
 from .stretch import stretch
 from .as_metres import as_metres
@@ -145,23 +146,21 @@ def get_segments(
 				split_at = [col for col in new_data.columns if col not in id_vars + SLKs + list(summarise.keys())]
 			if _validity_columns:
 				split_at = [col for col in split_at if col not in _validity_columns.values()]
-		# Treat all NAs the same
-		new_data.loc[:, split_at] = new_data.loc[:, split_at].fillna(-1)
 	# If split_at is False, the variable is an empty list
 	else:
 		split_at = []
 	
 	# Sort by all id_vars, then SLK, then split_at if declared
 	new_data = new_data.drop_duplicates(subset = id_vars + SLKs + split_at)
-	new_data = new_data.sort_values(id_vars + SLKs + split_at).reset_index(drop=True)
+	new_data = new_data.sort_values(id_vars + SLKs + split_at, na_position="first").reset_index(drop=True)
 	
 	#Check for Points of Equation
 	#If both SLK and true SLK are declared, create a column equal to the difference between the two and check for changes in the variable
 	if bool(true_SLK and SLK):
 		new_data['slk_diff'] = new_data[true_SLK] - new_data[SLK]
-		new_data.insert(0, "groupkey", new_data.groupby(split_at + id_vars + ['slk_diff']).ngroup())
+		new_data.insert(0, "groupkey", _groups(new_data, split_at + id_vars + ['slk_diff'])[0].ngroup())
 	else:
-		new_data.insert(0, "groupkey", new_data.groupby(split_at + id_vars).ngroup())
+		new_data.insert(0, "groupkey", _groups(new_data, split_at + id_vars)[0].ngroup())
 	
 	# Create lag and lead columns for SLK, true SLK, and the split_at key to check whether a new group has started
 	for var in SLKs:
@@ -195,6 +194,26 @@ def get_segments(
 	return _summarised(new_data, SLKs, id_vars, split_at, summarise, segment_size, _validity_columns)
 
 
+def _groups(data: Any, keys: List[str]) -> tuple[Any, List[int]]:
+	"""Group by `keys`, with missing values as groups of their own that sort first.
+
+	Earlier versions filled missing split values with -1, which fails for text
+	and categorical columns and merged them with real -1s; it also put them
+	first, which a "has a value" key before each such column keeps. Returns the
+	groups and the positions of those extra index levels.
+	"""
+	by: List[Any] = []
+	extra: List[int] = []
+	for key in keys:
+		column = data[key]
+		missing = column.isna()
+		if missing.any():
+			extra.append(len(by))
+			by.append(pd.Series(~missing.to_numpy(), index=data.index, name=f"__has_{len(by)}"))
+		by.append(key)
+	return data.groupby(by, dropna=False, observed=True), extra
+
+
 def _summarised(
 	new_data: Any,
 	SLKs: List[str],
@@ -225,7 +244,10 @@ def _summarised(
 				agg_dict.update(summary.aggregations())
 			else:
 				agg_dict.update(summarise)
-		new_data = new_data.groupby(['segment_id'] + id_vars + split_at).agg(agg_dict)
+		groups, extra_levels = _groups(new_data, ['segment_id'] + id_vars + split_at)
+		new_data = groups.agg(agg_dict)
+		if extra_levels:
+			new_data = new_data.droplevel(extra_levels)
 		masks = {}
 		if summary is not None:
 			new_data, masks = summary.take_masks(new_data)
@@ -256,8 +278,10 @@ def _summarised(
 		new_data = new_data.reset_index('segment_id', drop=True)
 		new_data = new_data.reset_index()
 	
-	# After the aggregations are done, the missing data can go back to being NaN
-	new_data.loc[:, split_at] = new_data.loc[:, split_at].replace(-1, np.nan)
+	# Missing split values come back as NaN, as they always have.
+	for column in split_at:
+		if new_data[column].dtype == object:
+			new_data[column] = new_data[column].where(new_data[column].notna(), np.nan)
 	new_data = new_data.sort_values(id_vars + start_cols + end_cols)
 
 	#sort columns
@@ -388,14 +412,12 @@ def _first_and_last_cells(
 	elif not split_at:
 		split_at = []
 	cells = frame.loc[keep, id_vars + list(split_at)]
-	if bool(split_at):
-		cells.loc[:, split_at] = cells.loc[:, split_at].fillna(-1)
 	cells["SLK"] = metres[start].to_numpy(dtype=np.float64)[keep]
 	if start_true is not None:
 		cells["true_SLK"] = metres[start_true].to_numpy(dtype=np.float64)[keep]
 	cells["__count"] = count[keep]
 	cells["__row"] = np.flatnonzero(keep)
-	cells = cells.sort_values(id_vars + SLKs + list(split_at))
+	cells = cells.sort_values(id_vars + SLKs + list(split_at), na_position="first")
 	count = cells.pop("__count").to_numpy()
 	order = cells.pop("__row").to_numpy()
 
@@ -410,7 +432,7 @@ def _first_and_last_cells(
 	if start_true is not None:
 		cells["slk_diff"] = cells["true_SLK"] - cells["SLK"]
 		keys = keys + ["slk_diff"]
-	groupkey = cells.groupby(keys).ngroup().to_numpy()
+	groupkey = _groups(cells, keys)[0].ngroup().to_numpy()
 	last = first + (count - 1) * segment_size
 	starts_segment = np.ones(len(cells), dtype=bool)
 	starts_segment[1:] = (groupkey[1:] != groupkey[:-1]) | (last[:-1] != first[1:] - segment_size)
