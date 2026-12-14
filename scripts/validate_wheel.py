@@ -14,6 +14,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--expected-version", required=True)
+    parser.add_argument("--polars", action="store_true", help="also validate the optional Polars edge")
     args = parser.parse_args()
 
     wheel = args.wheel.resolve()
@@ -39,7 +40,7 @@ def main() -> None:
         # Install with the declared dependencies, so a missing or wrong
         # requirement fails here rather than for users.
         subprocess.run(
-            [python, "-m", "pip", "install", "--disable-pip-version-check", str(wheel)],
+            [python, "-m", "pip", "install", "--disable-pip-version-check", str(wheel) + ("[polars]" if args.polars else "")],
             check=True,
         )
 
@@ -84,6 +85,20 @@ assert ids.tolist() == [0, 0, 1], ids
 print(f"pyroads {pyroads.__version__}")
 print(f"backend: {pyroads.backend()}")
 print(f"native: {native.__file__}")
+"""
+        if args.polars:
+            check += """
+import polars as pl
+polars_target = pl.from_pandas(target)
+merged = merge.on_slk_intervals(
+    polars_target, pl.from_pandas(data), ["road"],
+    [merge.Action("surface", merge.Aggregation.KeepLongest()), merge.Action("iri", merge.Aggregation.Max())],
+    ("slk_from", "slk_to"),
+)
+assert merged["iri"].to_list() == [3.0, 3.0, None], merged
+assert merged["surface"][0] == "AC" and merged["surface"][2] is None, merged
+ids = segmenter.segment_by_categories_and_slk_discontinuities(polars_target, ["road"], ("slk_from", "slk_to"))
+assert ids.to_list() == [0, 0, 1], ids
 """
         environment_vars = os.environ.copy()
         environment_vars.pop("PYTHONPATH", None)
