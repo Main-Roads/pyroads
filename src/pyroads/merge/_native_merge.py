@@ -131,7 +131,7 @@ def _decode(kind: str, series: Any, codes: np.ndarray, first: np.ndarray, decode
     # unmatched targets, including an entirely empty source dictionary.
     rows = pc.take(pa.array(first), pa.array(codes, mask=codes < 0))
     if kind == "pandas":
-        return pd.array(pc.take(_edge.pandas_arrow(series), rows), dtype="str")
+        return pd.array(pc.take(series, rows), dtype="str")
     import polars as pl
 
     taken = series.gather(pl.Series(rows))
@@ -178,8 +178,9 @@ def merge(
     )
     numeric = np.asarray(numeric).reshape(n_target, len(numeric_actions)).T
     codes = np.asarray(codes).reshape(n_target, len(categorical_actions)).T
+    value_columns = data_columns[len(join_left) + 2:]
     categorical_results = [
-        _decode(kind, data[action.column_name], action_codes, rows, decoders.get(action.column_name))
+        _decode(kind, value_columns[position[action.column_name]], action_codes, rows, decoders.get(action.column_name))
         for action, action_codes, rows in zip(categorical_actions, codes, first_rows)
     ]
     return numeric, categorical_results, n_groups

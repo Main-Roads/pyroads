@@ -124,6 +124,22 @@ def test_shuffled_matches_use_original_values_and_index_labels():
     assert result["longest"].tolist() == ["PM", "AC"]
 
 
+def test_batch_results_preserve_column_metadata_and_isolate_mutations():
+    target, data = make_frames(roads=1)
+    target.columns.name = "fields"
+    actions = [ACTIONS[-1], ACTIONS[0], ACTIONS[1]]
+    result = on_slk_intervals(target, data, JOIN, actions, FROM_TO)
+    assert result.columns.name == "fields"
+    assert list(result.columns) == [*target.columns, "surface_kl", "value_0", "value_1"]
+    result.loc[0, "slk_from"] = -1.0
+    assert target.loc[0, "slk_from"] >= 0.0
+    target.attrs["source"] = "roads"
+    target.columns = pd.Index(target.columns, dtype=object)
+    labelled = on_slk_intervals(target, data, JOIN, actions, FROM_TO)
+    assert labelled.attrs == target.attrs
+    assert labelled.columns.dtype == target.columns.dtype
+
+
 def test_keep_longest_tie_goes_to_first_seen():
     target = pd.DataFrame({"road": ["A"], "slk_from": [0.0], "slk_to": [10.0]})
     data = pd.DataFrame(
