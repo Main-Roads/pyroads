@@ -1,14 +1,17 @@
-from typing import Optional, Union, Literal
+from typing import Any, Optional, Union, Literal
 
 import numpy as np
 import pandas as pd
 
 from .as_metres import as_metres
+from ._rows import assemble, rows_with_two_values
 from pyroads._backend import native
+from pyroads._dataframe import _to_pandas, supports_pandas_and_polars
+from pyroads.segmenter._util import _native_frames as frames
 
 
 def stretch(
-		data: pd.DataFrame,
+		data: Any,
 		start: Optional[str] = None,
 		end: Optional[str] = None,
 		start_true: Optional[str] = None,
@@ -17,7 +20,7 @@ def stretch(
 		sort: Optional[list[str]] = None,
 		as_km: bool = True,
 		keep_ranges: bool = False
-	) -> 'pd.DataFrame':
+	) -> Any:
 	"""
 	Replicates rows such that all observations have the same SLK length.
 
@@ -40,6 +43,76 @@ def stretch(
 		keep_ranges (bool): Retains the slk_from and slk_to columns, but the values are repeated. Useful for regrouping into original intervals later.
 	"""
 
+	kind = frames.kind_of(data)
+	mapping = {start: 'START_SLK', start_true: 'START_TRUE', end: 'END_SLK', end_true: 'END_TRUE'}
+	renamed = [mapping.get(column, column) for column in frames.column_names(data)]
+	original = dict(zip(reversed(renamed), reversed(frames.column_names(data))))
+	starts = [col for col in ['START_SLK', 'START_TRUE'] if col in original]
+	ends = [col for col in ['END_SLK', 'END_TRUE'] if col in original]
+	names = [v for k, v in zip([start, start_true], ['SLK', 'true_SLK']) if k is not None]
+	SLKs = starts + ends
+	if (
+		not starts
+		or not len(starts) == len(ends) == len(names)
+		or len(set(renamed)) != len(renamed)
+		or not all(frames.is_numeric(data, original[slk]) for slk in SLKs)
+	):
+		return _stretch_by_pandas(data, start, end, start_true, end_true, segment_size, sort, as_km, keep_ranges)
+
+	rows = rows_with_two_values(data)
+	if isinstance(sort, list):
+		missing = [name for name in sort if name not in original]
+		if missing:
+			raise KeyError(missing[0])
+		keys = frames.select(data, [original[name] for name in sort])
+		keys = (keys if kind == "pandas" else _to_pandas(keys)).reset_index(drop=True).set_axis(sort, axis=1)
+		if rows is not None:
+			keys = keys.iloc[rows]
+		rows = keys.sort_values(sort).index.to_numpy(dtype=np.int64)
+
+	table = frames.table(kind, frames.measure_columns(kind, data, [original[slk] for slk in SLKs]))
+	size = None if segment_size == 'GCD' else float(segment_size)
+	try:
+		gcd, source, columns = native.stretch_frame(table, rows, size)
+	except ValueError as error:
+		if str(error) == "not finite":
+			for slk in SLKs:
+				column = data[original[slk]]
+				column = column if kind == "pandas" else column.to_pandas()
+				as_metres(column if rows is None else column.iloc[rows])
+		raise
+	if size is not None and size > gcd:
+		print(f'`segment_size` is too large. Defaulting to the GCD, of {gcd}m.')
+
+	new_columns: dict[str, Any] = {}
+	for index, (start_slk, end_slk, name) in enumerate(zip(starts, ends, names)):
+		new_starts, new_ends, source_starts = columns[3 * index: 3 * index + 3]
+		new_columns[start_slk] = source_starts.astype(np.int64)
+		new_columns[name] = new_starts / 1000 if as_km else new_starts
+		new_columns[end_slk] = new_ends
+	if keep_ranges and as_km:
+		for slk in SLKs:
+			new_columns[slk] = new_columns[slk] / 1000
+	result = assemble(data, source, new_columns, renamed)
+	if kind == "pandas":
+		result = result.reset_index(drop=True)
+	return result if keep_ranges else result.drop(SLKs, axis=1) if kind == "pandas" else result.drop(SLKs)
+
+
+def _stretch_by_pandas(
+		data: Any,
+		start: Optional[str],
+		end: Optional[str],
+		start_true: Optional[str],
+		end_true: Optional[str],
+		segment_size: Union[int, Literal["GCD"]],
+		sort: Optional[list[str]],
+		as_km: bool,
+		keep_ranges: bool,
+	) -> Any:
+	"""The pandas implementation, for inputs the native one does not take."""
+	if not isinstance(data, pd.DataFrame):
+		return _stretch_by_pandas_polars(data, start, end, start_true, end_true, segment_size, sort, as_km, keep_ranges)
 	new_data = data.reset_index(drop=True)
 	new_data = new_data.dropna(thresh=2)  # drop any row that does not contain at least two non-missing values.
 	
@@ -106,3 +179,12 @@ def stretch(
 		new_data = new_data.reset_index(drop=True)
 	
 	return new_data
+
+
+_stretch_by_pandas_polars = supports_pandas_and_polars(
+	_stretch_by_pandas,
+	computed=lambda arguments: [
+		*(arguments[name] for name in ("start", "end", "start_true", "end_true")),
+		"SLK", "true_SLK", "START_SLK", "END_SLK", "START_TRUE", "END_TRUE",
+	],
+)
