@@ -31,6 +31,8 @@ def _is_polars_dataframe(value: Any) -> bool:
 
 def _infers_string() -> bool:
     """Whether pandas stores text as Arrow strings (pandas 3, or the 2.x option)."""
+    if int(pd.__version__.split(".")[0]) >= 3:
+        return isinstance(pd.api.types.pandas_dtype("str"), pd.StringDtype)
     try:
         return bool(pd.get_option("future.infer_string"))
     except (KeyError, AttributeError):  # pandas before 2.1 has no such option
