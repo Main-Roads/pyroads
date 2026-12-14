@@ -7,7 +7,8 @@
 - The Rust extension is required. pyroads no longer falls back to Numba or
   Python code: if `pyroads._native` cannot be imported, `import pyroads`
   fails with an installation hint. Numba is no longer a dependency.
-- pyarrow 14 or newer is a required dependency.
+- pyarrow 14 or newer is a required dependency, pandas must be 2.0 or newer,
+  and the `polars` extra needs Polars 1.3 or newer.
 - `on_slk_intervals` is the only merge entry point. Removed:
   `on_slk_intervals_numba`, `on_slk_intervals_auto`,
   `on_slk_intervals_fallback`, `on_slk_intervals_optimized`,
@@ -23,31 +24,67 @@
   `Aggregation.KeepLongest()`.
 - For Polars input, missing results are `null` instead of NaN: merge results
   with nothing to aggregate, `split_rows_by_segmentation` index columns where
-  one side has no row, and float columns carried over from the input. A NaN
-  produced by arithmetic (such as `inf - inf`) stays NaN, and pandas results
-  are unchanged. Replace `is_nan()` / `fill_nan(...)` on these results with
-  `is_null()` / `fill_null(...)`. `get_segments` and `interval_merge`
-  summaries still return NaN.
+  one side has no row, value columns of rows that overlap no input row, float
+  columns carried over from the input, and `get_segments` / `interval_merge`
+  summaries whose group had no value to reduce (or whose callback returned
+  `None`). `size`, `count` and `sum` keep their values (`sum` of nothing is
+  0.0, as in pandas). A NaN produced by arithmetic (such as `inf - inf`)
+  stays NaN, and pandas results are unchanged. Replace `is_nan()` /
+  `fill_nan(...)` on these results with `is_null()` / `fill_null(...)`.
+- Polars results keep the input's column types: `Categorical` keys stay
+  `Categorical` (they came back as `String`), integer value columns of
+  `split_rows_by_category_to_max_segment_length` stay integers with null where
+  there is no value (they became `Float64`), and empty results keep their
+  column types.
 - The performance logger reports both pandas and Polars merges as
   `on_slk_intervals`.
 
+### Added
+
+- `pyroads.set_num_threads(n)` sets the number of native threads for every
+  later call, and `pyroads.get_num_threads()` reports it. `n_jobs=` sets it for
+  one call of `on_slk_intervals`, `cross_sections`,
+  `cross_sections_normalised`, `split_rows_by_segmentation`,
+  `segment_by_categories_and_slk_discontinuities` (and the `_true_` variant),
+  `split_rows_by_category_to_max_segment_length`, both homogeneous
+  segmentation methods, `make_segments` and `stretch`. Results do not depend
+  on the thread count.
+
 ### Performance
 
-- The merge hands its key, interval and value columns to one native call as
-  Arrow tables, and builds group ids and `KeepLongest` codes there. 200k
-  targets x 1M data rows, two text keys, four actions: pandas input
-  314 -> 140 ms, Polars input 291 -> 120 ms. Peak memory with Polars input
-  is a steady 83 MiB (0.9.1 varied between 54 and 167 MiB from run to run);
-  with pandas input it is 81 MiB against 69 MiB.
-- `split_rows_by_segmentation` and `cross_sections` sort their events
-  natively and gather text columns without Python objects: 597 -> 325 ms and
-  931 -> 445 ms with pandas input on 700k and 800k rows.
-- Functions that run on pandas internally convert Polars text columns
-  through Arrow. With Polars input, `split_rows_by_segmentation`,
-  `cross_sections`, `make_segments` and `stretch` are 3-6 times faster, and
-  `segment_by_categories` about twice as fast.
-- An explicit `n_jobs` reuses its thread pool instead of building one per
-  merge.
+The segmenter, homogeneous segmentation, `make_segments` and `stretch` now
+make one native call each, like the merge: key encoding, checks, sorting and
+the per-group work run in Rust, on several threads, and read pandas and
+Polars columns through Arrow without converting one into the other. Only
+row positions come back, and each library copies its own pass-through
+columns once.
+
+Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
+12-core Linux machine (`benchmarks/run.py`):
+
+| Workload | Rows in | pandas: ms | pandas: peak MiB | Polars: ms | Polars: peak MiB |
+|---|---:|---:|---:|---:|---:|
+| `on_slk_intervals` | 1,200,000 | 314 -> 151 | 71 -> 54 | 291 -> 126 | 80 -> 53 |
+| `split_rows_by_segmentation` | 700,000 | 597 -> 150 | 221 -> 26 | 1163 -> 132 | 238 -> 52 |
+| discontinuity segment ids | 500,000 | 88 -> 29 | 26 -> 0 | 293 -> 29 | 54 -> 0 |
+| `cross_sections` | 800,000 | 931 -> 155 | 254 -> 31 | 2016 -> 149 | 408 -> 82 |
+| `split_rows_by_category_to_max_segment_length` | 100,000 | 381 -> 99 | 121 -> 39 | failed -> 55 | -> 32 |
+| MCV homogeneous segmentation | 200,000 | 155 -> 136 | 10 -> 7 | 129 -> 136 | 12 -> 11 |
+| `make_segments` | 200,000 | 128 -> 56 | 41 -> 27 | 521 -> 46 | 70 -> 32 |
+| `stretch` | 200,000 | 101 -> 53 | 99 -> 53 | 769 -> 41 | 154 -> 46 |
+| `get_segments` on a 1 m grid | 500 | 352 -> 19 | 57 -> 0 | 332 -> 29 | 57 -> 0 |
+
+- Inputs with `object` or `category` text columns and small inputs (a few
+  hundred rows, one group) are faster than in 0.9.1 too, and importing
+  pyroads is about 15% faster.
+- `get_segments` no longer stretches rows onto the grid of the greatest
+  common divisor of their lengths when rows do not overlap: one 1,001 m row
+  among 1,000 m rows used to multiply the rows a thousandfold. Built-in
+  summaries (`mean`, `sum`, `min`, `max`, `first`, `last`, `count`, `size`) are
+  computed from the rows, with pandas' own summation order, so results are
+  unchanged.
+- The merge keeps only the group order once groups are known, and reads row
+  positions through it instead of copying them.
 - The extension is built with link-time optimisation (1.7 MB -> 1.1 MB).
 
 ### Fixed
@@ -55,6 +92,7 @@
 - With Polars input, `segment_by_categories_and_slk_discontinuities` and the
   `_true_` variant returned ids in sorted order, so they landed on the wrong
   rows unless the input was already sorted.
+- `split_rows_by_category_to_max_segment_length` failed for Polars input.
 - Polars results of functions that run on pandas internally failed with
   `TypeError` when a text column had a missing value.
 - `get_segments(..., summarise=False)` raised `UnboundLocalError`; it now
@@ -68,11 +106,15 @@
 - Release candidates (`v0.10.0rc1`) are published as GitHub pre-releases.
 - The wheel check installs the wheel with its dependencies and runs a few
   public calls.
+- CI also tests the minimum supported pandas, NumPy, pyarrow and Polars, and
+  runs the benchmarks as an advisory job.
 
 ### Internal
 
-- `benchmarks/run.py` measures the time and peak memory of public calls;
-  `benchmarks/baseline-0.9.1.json` holds the 0.9.1 numbers.
+- `benchmarks/run.py` measures the time and peak memory of public calls for
+  pandas, `object`, `category` and Polars inputs, at full size or small
+  (`--scale`), and the import time; `benchmarks/baseline-0.9.1.json` holds the
+  0.9.1 numbers.
 - `test/golden` pins 0.9.1 results for pandas input and checks Polars input
   against them.
 - The legacy pandas merge survives as a test oracle in

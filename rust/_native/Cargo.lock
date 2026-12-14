@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "pyroads-native"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
