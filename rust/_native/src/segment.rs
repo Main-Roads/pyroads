@@ -182,19 +182,19 @@ fn run_cross_sections(
         .iter()
         .map(|ranks| (ranks.parts[0].as_slice(), ranks.n))
         .collect();
-    let (all, n_all) = encode::combine_ranks(&codes, MissingRank::Drop);
+    let (all, n_all) = encode::combine_ranks(&codes, MissingRank::Drop)?;
     if let Some(failure) = measures.ordered_failure(0, &all, n_all as usize) {
         return Ok(Err(failure));
     }
     drop(all);
     let rows = measures.true_from.len();
-    let (groups, n_groups) = encode::combine_ranks(&codes[..n_group], MissingRank::Drop);
+    let (groups, n_groups) = encode::combine_ranks(&codes[..n_group], MissingRank::Drop)?;
     let (ascending, descending) = if n_cross == 0 {
         (vec![0; rows], vec![0; rows])
     } else {
         (
-            encode::combine_ranks(&codes[n_group..], MissingRank::Last).0,
-            encode::combine_ranks(&codes[n_group..], MissingRank::LastDescending).0,
+            encode::combine_ranks(&codes[n_group..], MissingRank::Last)?.0,
+            encode::combine_ranks(&codes[n_group..], MissingRank::LastDescending)?.0,
         )
     };
     drop(ranks);
@@ -390,7 +390,7 @@ fn run_overlay(
         .zip(&ranks)
         .map(|(codes, ranks)| (codes.as_slice(), ranks.n))
         .collect();
-    let (groups, n_groups) = encode::combine_ranks(&codes, MissingRank::Drop);
+    let (groups, n_groups) = encode::combine_ranks(&codes, MissingRank::Drop)?;
     drop(stacked);
     drop(ranks);
     for (part, measures) in measures.iter().enumerate() {
@@ -543,7 +543,7 @@ pub(crate) fn check_measure<'py>(
         let (groups, n_groups) = if codes.is_empty() {
             (vec![0; from.len()], 1)
         } else {
-            encode::combine_ranks(&codes, MissingRank::Drop)
+            encode::combine_ranks(&codes, MissingRank::Drop)?
         };
         let buckets = Buckets::new(&groups, n_groups as usize);
         let failure = if mode == 1 {
@@ -629,7 +629,7 @@ fn sorted_segments(
     let (key, n_keys_seen) = if codes.is_empty() {
         (vec![0; rows], 1)
     } else {
-        encode::combine_ranks(&codes, MissingRank::Last)
+        encode::combine_ranks(&codes, MissingRank::Last)?
     };
     drop(ranks);
     let in_order = |a: usize, b: usize| {
