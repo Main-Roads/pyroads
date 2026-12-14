@@ -1,4 +1,5 @@
 from ._functions.get_segments import get_segments as get_segments
+from ._functions.get_segments import _polars_runs
 from ._functions.interval_merge import interval_merge as interval_merge
 from ._functions.make_segments import make_segments as make_segments
 from ._functions.stretch import stretch as stretch
@@ -20,6 +21,10 @@ def _summarising(function, frame_arguments, rename=None):
 		arguments = dict(bound.arguments)
 		if not any(_is_polars_dataframe(arguments[name]) for name in frame_arguments):
 			return function(*args, **kwargs)
+		if all(_is_polars_dataframe(arguments[name]) for name in frame_arguments):
+			result = _polars_runs(arguments)
+			if result is not None:
+				return result
 		summarise = arguments["summarise"]
 		inputs = [arguments[name] for name in frame_arguments if _is_polars_dataframe(arguments[name])]
 		validity = {}

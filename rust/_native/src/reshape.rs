@@ -184,6 +184,83 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
 
 type StretchResult = (i64, Py<PyArray1<i64>>, Vec<Py<PyArray1<f64>>>);
 
+type RunBounds = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
+
+/// Order by identifier and first cell. Overlapping runs need the full grid;
+/// otherwise split values only affect adjacency, never row order.
+#[pyfunction]
+pub(crate) fn segment_runs<'py>(
+    py: Python<'py>,
+    table: &Bound<'py, PyAny>,
+    n_ids: usize,
+    starts: PyReadonlyArray1<'py, f64>,
+    counts: PyReadonlyArray1<'py, i64>,
+    step: i64,
+) -> PyResult<Option<RunBounds>> {
+    let keys = arrow_io::import_table(table)?;
+    let starts = starts.as_slice()?;
+    let counts = counts.as_slice()?;
+    if n_ids == 0
+        || n_ids > keys.len()
+        || step <= 0
+        || starts.len() != counts.len()
+        || keys.iter().any(|c| c.len() != starts.len())
+    {
+        return Err(value_error(
+            "expected aligned segment keys, starts and counts and a positive step",
+        ));
+    }
+    let run = || -> Result<_, String> {
+        let columns: Vec<_> = keys[..n_ids].iter().map(|c| vec![c]).collect();
+        let ranks = crate::segment::key_ranks(&columns)?;
+        let codes: Vec<_> = ranks.iter().map(|r| (r.parts[0].as_slice(), r.n)).collect();
+        let (ids, _) = encode::combine_ranks(&codes, encode::MissingRank::Drop)?;
+        drop(ranks);
+        let split = keys[n_ids..]
+            .par_iter()
+            .map(|c| encode::factorize(c, true).map(|mut codes| codes.parts.remove(0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut order: Vec<usize> = (0..starts.len())
+            .filter(|&i| ids[i] != encode::NONE && counts[i] > 0)
+            .collect();
+        let compare = |&a: &usize, &b: &usize| {
+            ids[a]
+                .cmp(&ids[b])
+                .then_with(|| starts[a].total_cmp(&starts[b]))
+        };
+        if !order.is_sorted_by(|a, b| !compare(a, b).is_gt()) {
+            order.par_sort_unstable_by(compare);
+        }
+        let mut heads = Vec::new();
+        if !order.is_empty() {
+            heads.push(0_i64);
+        }
+        for (i, pair) in order.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if ids[a] == ids[b] {
+                let end = starts[a] + counts[a] as f64 * step as f64;
+                if starts[b] < end {
+                    return Ok(None);
+                }
+                if starts[b] == end && split.iter().all(|key| key[a] == key[b]) {
+                    continue;
+                }
+            }
+            heads.push(i as i64 + 1);
+        }
+        Ok(Some((order.into_iter().map(|i| i as i64).collect(), heads)))
+    };
+    let result = py
+        .detach(|| with_threads(0, run).and_then(|r| r))
+        .map_err(value_error)?;
+    Ok(result.map(|(rows, heads)| {
+        (
+            PyArray1::from_vec(py, rows).unbind(),
+            PyArray1::from_vec(py, heads).unbind(),
+        )
+    }))
+}
+
 /// `stretch` on its measure columns. `table` holds the start columns, then
 /// the end columns, of each measure; `rows` the input rows to use, in order.
 /// `segment_size` of `None` uses the greatest common divisor of the lengths
