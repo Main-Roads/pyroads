@@ -669,8 +669,8 @@ dev = [
 requires-dist = [
     { name = "deprecated" },
     { name = "numpy" },
-    { name = "pandas" },
-    { name = "polars", marker = "extra == 'polars'" },
+    { name = "pandas", specifier = ">=2.0" },
+    { name = "polars", marker = "extra == 'polars'", specifier = ">=1.3" },
     { name = "pre-commit", marker = "extra == 'dev'" },
     { name = "pyarrow", specifier = ">=14" },
     { name = "pyright", marker = "extra == 'dev'" },
