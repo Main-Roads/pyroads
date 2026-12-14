@@ -826,8 +826,8 @@ fn segment_bounds(
 fn segment_steps(
     [slk_from, slk_to, true_from, true_to]: [f64; 4],
     lengths: (f64, f64),
-    emit: impl FnMut(f64),
-) -> Result<bool, String> {
+    mut emit: impl FnMut(f64, bool),
+) -> Result<(), String> {
     // If the SLK spacing is the same as the true spacing, the SLKs land on
     // round multiples of the length; otherwise the true measures do.
     let use_slk = (slk_from - slk_to) == (true_from - true_to);
@@ -839,8 +839,8 @@ fn segment_steps(
     if from > to {
         return Err("measure from must be less than measure to".into());
     }
-    crate::linspace_steps_emit(from, to, lengths.0, lengths.1, emit);
-    Ok(use_slk)
+    crate::linspace_steps_emit(from, to, lengths.0, lengths.1, |step| emit(step, use_slk));
+    Ok(())
 }
 
 /// One segment cut at multiples of `max_length`, each part matched to
@@ -850,53 +850,43 @@ fn max_length_segment(
     segments: &SortedSegments,
     measures: &Measures,
     lengths: (f64, f64),
-) -> Result<MaxLengthRows, String> {
+    sources: &mut Vec<usize>,
+    out: &mut MaxLengthRows,
+) -> Result<(), String> {
     let bounds = segment_bounds(positions, segments, measures);
     let [slk_from, slk_to, true_from, true_to] = bounds;
-    let mut steps = Vec::new();
-    let use_slk = segment_steps(bounds, lengths, |step| steps.push(step))?;
     let rescale = |step: f64, from_a: f64, to_a: f64, from_b: f64, to_b: f64| {
         round3((step - from_a) / (to_a - from_a) * (to_b - from_b) + from_b)
     };
-    let mut out = MaxLengthRows::default();
-    for pair in steps.windows(2) {
-        for (step, slk, true_measure) in [
-            (pair[0], &mut out.slk_from, &mut out.true_from),
-            (pair[1], &mut out.slk_to, &mut out.true_to),
-        ] {
-            if use_slk {
-                slk.push(step);
-                true_measure.push(rescale(step, slk_from, slk_to, true_from, true_to));
-            } else {
-                slk.push(rescale(step, true_from, true_to, slk_from, slk_to));
-                true_measure.push(step);
-            }
+    let start = out.source.len();
+    let mut previous = None;
+    segment_steps(bounds, lengths, |step, use_slk| {
+        let end = if use_slk {
+            (step, rescale(step, slk_from, slk_to, true_from, true_to))
+        } else {
+            (rescale(step, true_from, true_to, slk_from, slk_to), step)
+        };
+        if let Some((slk, true_measure)) = previous.replace(end) {
+            out.slk_from.push(slk);
+            out.true_from.push(true_measure);
+            out.slk_to.push(end.0);
+            out.true_to.push(end.1);
         }
-    }
+    })?;
     // Sources keep their input order within the segment, as a stable sort by
     // (keys, segment) leaves them.
-    let mut sources: Vec<usize> = (positions.0..positions.1)
-        .map(|i| segments.row(i))
-        .collect();
+    sources.clear();
+    sources.extend((positions.0..positions.1).map(|i| segments.row(i)));
     sources.sort_unstable();
-    let source_from: Vec<f64> = sources.iter().map(|&row| measures.true_from[row]).collect();
-    let source_to: Vec<f64> = sources.iter().map(|&row| measures.true_to[row]).collect();
-    out.source = crate::longest_overlap_positions_impl(
-        &out.true_from,
-        &out.true_to,
-        &source_from,
-        &source_to,
-    )
-    .into_iter()
-    .map(|position| {
-        if position < 0 {
-            -1
-        } else {
-            sources[position as usize] as i64
-        }
-    })
-    .collect();
-    Ok(out)
+    out.source.extend(crate::longest_overlap_positions(
+        &out.true_from[start..],
+        &out.true_to[start..],
+        &measures.true_from,
+        &measures.true_to,
+        sources.len(),
+        |i| sources[i],
+    ));
+    Ok(())
 }
 
 struct MaxLengthOutput {
@@ -931,9 +921,11 @@ fn run_max_length(
     let mut total = 0_usize;
     for &run in &runs {
         let mut steps = 0_usize;
-        segment_steps(segment_bounds(run, &segments, &measures), lengths, |_| {
-            steps += 1
-        })?;
+        segment_steps(
+            segment_bounds(run, &segments, &measures),
+            lengths,
+            |_, _| steps += 1,
+        )?;
         total = total
             .checked_add(steps.saturating_sub(1))
             .ok_or("output row count overflow")?;
@@ -951,23 +943,22 @@ fn run_max_length(
             source: Vec::with_capacity(total),
         },
     };
-    // Release each batch of expanded segments before computing the next.
-    let parallel = parallel_groups(runs.len(), segments.ids.len());
-    for batch in runs.chunks(1024) {
-        let results = collect_indexed(batch.len(), parallel, |run| {
-            max_length_segment(batch[run], &segments, &measures, lengths)
-        });
-        for (&(start, _), result) in batch.iter().zip(results) {
-            let rows = result?;
-            output.segment_row.push(segments.row(start) as i64);
-            output.segment_id.push(segments.ids[start]);
-            output.counts.push(rows.source.len() as i64);
-            output.rows.slk_from.extend(rows.slk_from);
-            output.rows.slk_to.extend(rows.slk_to);
-            output.rows.true_from.extend(rows.true_from);
-            output.rows.true_to.extend(rows.true_to);
-            output.rows.source.extend(rows.source);
-        }
+    let mut sources = Vec::new();
+    for run in runs {
+        let before = output.rows.source.len();
+        max_length_segment(
+            run,
+            &segments,
+            &measures,
+            lengths,
+            &mut sources,
+            &mut output.rows,
+        )?;
+        output.segment_row.push(segments.row(run.0) as i64);
+        output.segment_id.push(segments.ids[run.0]);
+        output
+            .counts
+            .push((output.rows.source.len() - before) as i64);
     }
     Ok(output)
 }
