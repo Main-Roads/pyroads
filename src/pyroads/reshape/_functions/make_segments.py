@@ -4,6 +4,10 @@ import numpy as np
 import pandas as pd
 
 from .as_metres import as_metres
+from ._rows import assemble, rows_with_two_values
+from pyroads._backend import native
+from pyroads._dataframe import supports_pandas_and_polars
+from pyroads.segmenter._util import _native_frames as frames
 from pyroads.segmenter._util.linspace_steps import fixed_segment_boundaries_flat
 
 def make_segments(
@@ -67,8 +71,89 @@ def make_segments(
 
 	starts = [var for var in [start, start_true] if bool(var)]
 	ends = [var for var in [end, end_true] if bool(var)]
-	
-	new_data = data.copy()  # Copy of the dataset
+	slks = starts + ends
+	kind = frames.kind_of(data)
+	if (
+		not starts
+		or len(starts) != len(ends)
+		or len(set(slks)) != len(slks)
+		or not all(frames.is_numeric(data, slk) for slk in slks)
+	):
+		return _make_segments_by_pandas(data, start, end, start_true, end_true, max_segment, split_ends, km, id)
+
+	rows = rows_with_two_values(data)
+	names = [name for pair in zip(starts, ends) for name in pair]
+	try:
+		source, columns, start_end = native.make_segments_frame(
+			frames.table(kind, frames.measure_columns(kind, data, names)), rows, float(max_segment), split_ends, km
+		)
+	except ValueError as error:
+		if str(error) == "not finite":
+			for slk in slks:
+				as_metres(_column(data, slk, rows))
+		_check_no_length(data)
+		raise
+	_check_no_length(data)
+	if split_ends and len(starts) > 1:
+		# Earlier versions dropped their helper columns after the first measure.
+		raise KeyError("start_end")
+
+	# A start stays in integer metres unless something made it a float.
+	integer_starts = isinstance(max_segment, (int, np.integer)) and not split_ends and not km
+	new_columns = {}
+	for position, name in enumerate(names):
+		values = columns[position]
+		new_columns[name] = values.astype(np.int64) if integer_starts and position % 2 == 0 else values
+	if not split_ends:
+		new_columns["start_end"] = start_end
+	new_columns["Length"] = columns[-1]
+	result = assemble(data, source, new_columns)
+	if kind == "polars":
+		if id:
+			result = result.with_columns(
+				_polars_series("original_id", source + 1), _polars_series("segment_id", np.arange(1, len(source) + 1))
+			)
+		return result
+	if id:
+		result['original_id'] = result.index + 1
+		result['segment_id'] = np.arange(1, len(result) + 1)
+	return result.reset_index(drop=True)
+
+
+def _polars_series(name: str, values: Any) -> Any:
+	import polars as pl
+
+	return pl.Series(name, values)
+
+
+def _column(data: Any, name: str, rows: Any) -> Any:
+	column = data[name] if isinstance(data, pd.DataFrame) else data[name].to_pandas()
+	return column if rows is None else column.iloc[rows]
+
+
+def _check_no_length(data: Any) -> None:
+	if "Length" in frames.column_names(data):
+		raise ValueError("cannot insert Length, already exists")
+
+
+def _make_segments_by_pandas(
+	data: Any,
+	start: Optional[str],
+	end: Optional[str],
+	start_true: Optional[str],
+	end_true: Optional[str],
+	max_segment: int,
+	split_ends: bool,
+	km: bool,
+	id: bool,
+) -> Any:
+	"""The pandas implementation, for inputs the native one does not take."""
+	if not isinstance(data, pd.DataFrame):
+		return _make_segments_by_pandas_polars(data, start, end, start_true, end_true, max_segment, split_ends, km, id)
+	starts = [var for var in [start, start_true] if bool(var)]
+	ends = [var for var in [end, end_true] if bool(var)]
+
+	new_data: Any = data.copy()  # Copy of the dataset
 	
 	slks = [slk for slk in starts + ends if slk is not None]
 	
@@ -130,3 +215,9 @@ def make_segments(
 	new_data = new_data.reset_index(drop = True)
 	
 	return new_data
+
+
+_make_segments_by_pandas_polars = supports_pandas_and_polars(
+	_make_segments_by_pandas,
+	computed=lambda arguments: [*(arguments[name] for name in ("start", "end", "start_true", "end_true")), "Length"],
+)
