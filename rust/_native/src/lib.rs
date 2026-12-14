@@ -248,58 +248,19 @@ struct CrossSectionRows {
     true_to: Vec<f64>,
     slk_from: Vec<f64>,
     slk_to: Vec<f64>,
-    #[cfg(test)]
-    path: Vec<i64>,
     source: Vec<i64>,
     overlap: Vec<f64>,
     section: Vec<i64>,
 }
 
-impl CrossSectionRows {
-    #[cfg(test)]
-    fn append(&mut self, other: CrossSectionRows, section_offset: i64) {
-        self.true_from.extend(other.true_from);
-        self.true_to.extend(other.true_to);
-        self.slk_from.extend(other.slk_from);
-        self.slk_to.extend(other.slk_to);
-        self.path.extend(other.path);
-        self.source.extend(other.source);
-        self.overlap.extend(other.overlap);
-        self.section.extend(
-            other
-                .section
-                .into_iter()
-                .map(|section| section + section_offset),
-        );
-    }
-}
-
-/// Events of one or more groups, each group sorted by true measure.
-/// `event_type` is 0 for a start and 1 for an end.
-struct CrossSectionEvents<'a> {
-    measure_true: &'a [f64],
-    measure_slk: &'a [f64],
-    event_type: &'a [i64],
-    path: &'a [i64],
-    source: &'a [i64],
-}
-
-impl<'a> CrossSectionEvents<'a> {
-    #[cfg(test)]
-    fn slice(&self, start: usize, end: usize) -> CrossSectionEvents<'a> {
-        CrossSectionEvents {
-            measure_true: &self.measure_true[start..end],
-            measure_slk: &self.measure_slk[start..end],
-            event_type: &self.event_type[start..end],
-            path: &self.path[start..end],
-            source: &self.source[start..end],
-        }
-    }
+struct CrossSectionEvent {
+    measure_true: f64,
+    measure_slk: f64,
+    start: bool,
+    source: usize,
 }
 
 struct CrossSectionSweep {
-    paths: Vec<i64>,
-    source_offset: i64,
     source_path: Vec<usize>,
     path_position: Vec<usize>,
     overlap: Vec<f64>,
@@ -326,9 +287,7 @@ impl CrossSectionSweep {
                 rows.slk_from.push(measure_slk.0);
                 rows.slk_to.push(measure_slk.1);
             }
-            #[cfg(test)]
-            rows.path.push(self.paths[self.source_path[source]]);
-            rows.source.push(source as i64 + self.source_offset);
+            rows.source.push(source as i64);
             rows.overlap.push(self.overlap[source]);
             rows.section.push(section);
             self.overlap[source] = 0.0;
@@ -338,34 +297,21 @@ impl CrossSectionSweep {
 }
 
 /// Sweep one group and append its rows. Returns the number of sections emitted.
-/// Path and source ids may be any values; sources must span at most
-/// `event count` consecutive ids.
 fn cross_sections_group(
-    events: &CrossSectionEvents,
+    events: impl Iterator<Item = CrossSectionEvent>,
+    source_paths: &[u32],
     rows: &mut CrossSectionRows,
-) -> Result<i64, String> {
-    let event_count = events.measure_true.len();
-    if event_count == 0 {
-        return Ok(0);
-    }
-    let mut paths = events.path.to_vec();
+) -> i64 {
+    let mut paths = source_paths.to_vec();
     paths.sort_unstable();
     paths.dedup();
-    let source_offset = *events.source.iter().min().unwrap_or(&0);
-    let source_span = events
-        .source
-        .iter()
-        .map(|&source| (source - source_offset) as usize)
-        .max()
-        .map_or(0, |span| span + 1);
-    if source_span > event_count {
-        return Err("cross-section source ids must be dense within each group".to_string());
-    }
+    let source_span = source_paths.len();
     let path_count = paths.len();
     let mut sweep = CrossSectionSweep {
-        paths,
-        source_offset,
-        source_path: vec![0; source_span],
+        source_path: source_paths
+            .iter()
+            .map(|p| paths.binary_search(p).unwrap())
+            .collect(),
         path_position: vec![0; path_count],
         overlap: vec![0.0; source_span],
         touched: Vec::new(),
@@ -380,16 +326,11 @@ fn cross_sections_group(
     let mut section_true = (0.0, 0.0);
     let mut section_slk = (0.0, 0.0);
 
-    for event_index in 0..event_count {
-        if event_index > 0 && !active_paths.is_empty() {
-            let interval_true = (
-                events.measure_true[event_index - 1],
-                events.measure_true[event_index],
-            );
-            let interval_slk = (
-                events.measure_slk[event_index - 1],
-                events.measure_slk[event_index],
-            );
+    let mut previous = (0.0, 0.0);
+    for event in events {
+        if !active_paths.is_empty() {
+            let interval_true = (previous.0, event.measure_true);
+            let interval_slk = (previous.1, event.measure_slk);
             if interval_true.1 > interval_true.0 && interval_slk.1 > interval_slk.0 {
                 if section_paths.is_empty() || section_paths != active_paths {
                     if !section_paths.is_empty() {
@@ -420,13 +361,10 @@ fn cross_sections_group(
             }
         }
 
-        let path = sweep
-            .paths
-            .binary_search(&events.path[event_index])
-            .unwrap_or_default();
-        let source = (events.source[event_index] - source_offset) as usize;
-        sweep.source_path[source] = path;
-        if events.event_type[event_index] == 0 {
+        previous = (event.measure_true, event.measure_slk);
+        let source = event.source;
+        let path = sweep.source_path[source];
+        if event.start {
             source_previous[source] = path_tail[path];
             source_next[source] = -1;
             if path_tail[path] >= 0 {
@@ -458,32 +396,10 @@ fn cross_sections_group(
     }
 
     if section_paths.is_empty() {
-        return Ok(0);
+        return 0;
     }
     sweep.emit(rows, section_number, section_true, section_slk);
-    Ok(section_number + 1)
-}
-
-#[cfg(test)]
-fn cross_sections_run(
-    events: &CrossSectionEvents,
-    offsets: &[usize],
-) -> Result<CrossSectionRows, String> {
-    let groups = offsets.len().saturating_sub(1);
-    let parallel = groups > 1 && events.measure_true.len() >= PARALLEL_MIN_ITEMS;
-    let results = collect_indexed(groups, parallel, |group| {
-        let mut rows = CrossSectionRows::default();
-        let group_events = events.slice(offsets[group], offsets[group + 1]);
-        cross_sections_group(&group_events, &mut rows).map(|sections| (rows, sections))
-    });
-    let mut combined = CrossSectionRows::default();
-    let mut section_offset = 0;
-    for result in results {
-        let (rows, sections) = result?;
-        combined.append(rows, section_offset);
-        section_offset += sections;
-    }
-    Ok(combined)
+    section_number + 1
 }
 
 /// Split `items` into consecutive row blocks described by `offsets`.
@@ -1008,40 +924,6 @@ mod tests {
         set_default_threads(0);
         assert_eq!(inherited.unwrap(), 2);
         assert_eq!(overridden.unwrap(), 1);
-    }
-
-    #[test]
-    fn cross_sections_emit_sections_in_path_order() {
-        // Group 0: path 7 covers [0, 10], path 3 covers [5, 15].
-        // Group 1: path 7 covers [0, 2].
-        let measure = vec![0.0, 5.0, 10.0, 15.0, 0.0, 2.0];
-        let events = CrossSectionEvents {
-            measure_true: &measure,
-            measure_slk: &measure,
-            event_type: &[0, 0, 1, 1, 0, 1],
-            path: &[7, 3, 7, 3, 7, 7],
-            source: &[0, 1, 0, 1, 2, 2],
-        };
-        let rows = cross_sections_run(&events, &[0, 4, 6]).unwrap();
-        assert_eq!(rows.section, vec![0, 1, 1, 2, 3]);
-        assert_eq!(rows.path, vec![7, 7, 3, 3, 7]);
-        assert_eq!(rows.source, vec![0, 0, 1, 1, 2]);
-        assert_eq!(rows.overlap, vec![5.0, 5.0, 5.0, 5.0, 2.0]);
-        assert_eq!(rows.true_from, vec![0.0, 5.0, 5.0, 10.0, 0.0]);
-        assert_eq!(rows.true_to, vec![5.0, 10.0, 10.0, 15.0, 2.0]);
-    }
-
-    #[test]
-    fn cross_sections_reject_sparse_sources() {
-        let measure = vec![0.0, 1.0];
-        let events = CrossSectionEvents {
-            measure_true: &measure,
-            measure_slk: &measure,
-            event_type: &[0, 1],
-            path: &[0, 0],
-            source: &[0, 5],
-        };
-        assert!(cross_sections_run(&events, &[0, 2]).is_err());
     }
 
     #[test]

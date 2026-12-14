@@ -9,7 +9,7 @@ use crate::arrow_io::{self, Column};
 use crate::checks::{self, Buckets};
 use crate::encode::{self, MissingRank, Ranks};
 use crate::{
-    CrossSectionEvents, CrossSectionRows, OverlayRows, PARALLEL_MIN_ITEMS, collect_indexed,
+    CrossSectionEvent, CrossSectionRows, OverlayRows, PARALLEL_MIN_ITEMS, collect_indexed,
     cross_sections_group, with_threads,
 };
 
@@ -143,11 +143,11 @@ fn cross_section_group(
             .then(tie(a).cmp(&tie(b)))
             .then(a.cmp(&b))
     });
-    let mut source_of = vec![0_i64; m];
+    let mut source_of = vec![0; m];
     let mut source_rows = Vec::with_capacity(m);
     for &event in &order {
         if event < m {
-            source_of[event] = source_rows.len() as i64;
+            source_of[event] = source_rows.len();
             source_rows.push(row(event) as i64);
         }
     }
@@ -158,27 +158,18 @@ fn cross_section_group(
             measures.slk_to[row(event)]
         }
     };
-    let measure_true: Vec<f64> = order.iter().map(|&event| measure(event)).collect();
-    let measure_slk: Vec<f64> = order.iter().map(|&event| slk(event)).collect();
-    let event_type: Vec<i64> = order.iter().map(|&event| (event >= m) as i64).collect();
-    let path: Vec<i64> = order
-        .iter()
-        .map(|&event| ascending[row(event)] as i64)
-        .collect();
-    let source: Vec<i64> = order.iter().map(|&event| source_of[event % m]).collect();
-    drop(order);
-    let events = CrossSectionEvents {
-        measure_true: &measure_true,
-        measure_slk: &measure_slk,
-        event_type: &event_type,
-        path: &path,
-        source: &source,
-    };
+    let paths: Vec<_> = source_rows.iter().map(|&i| ascending[i as usize]).collect();
+    let events = order.into_iter().map(|event| CrossSectionEvent {
+        measure_true: measure(event),
+        measure_slk: slk(event),
+        start: event < m,
+        source: source_of[event % m],
+    });
     let mut out = CrossSectionRows {
         normalised,
         ..Default::default()
     };
-    let sections = cross_sections_group(&events, &mut out)?;
+    let sections = cross_sections_group(events, &paths, &mut out);
     for value in out.source.iter_mut() {
         *value = source_rows[*value as usize];
     }
@@ -982,6 +973,52 @@ pub(crate) fn max_length_frame<'py>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_sections_emit_sources_in_path_order() {
+        let measures = Measures {
+            slk_from: vec![5., 0., 0.].into(),
+            slk_to: vec![15., 1., 10.].into(),
+            true_from: vec![5., 0., 0.].into(),
+            true_to: vec![15., 1., 10.].into(),
+        };
+        for normalised in [false, true] {
+            let (rows, sections) =
+                cross_section_group(&[0, 2], &measures, &[3, 0, 7], &[7, 0, 3], normalised)
+                    .unwrap();
+            assert_eq!(sections, 3);
+            assert_eq!(rows.section, [0, 1, 1, 2]);
+            assert_eq!(rows.source, [2, 2, 0, 0]);
+            assert_eq!(rows.overlap, [5.; 4]);
+            if normalised {
+                assert_eq!(rows.true_from, [0., 5., 10.]);
+                assert_eq!(rows.true_to, [5., 10., 15.]);
+            } else {
+                assert_eq!(rows.true_from, [0., 5., 5., 10.]);
+                assert_eq!(rows.true_to, [5., 10., 10., 15.]);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_sections_recover_sparse_input_rows_with_tied_starts() {
+        let measures = Measures {
+            slk_from: vec![0.; 6].into(),
+            slk_to: vec![1.; 6].into(),
+            true_from: vec![0.; 6].into(),
+            true_to: vec![1.; 6].into(),
+        };
+        let (rows, _) = cross_section_group(
+            &[0, 5],
+            &measures,
+            &[1, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0, 1],
+            true,
+        )
+        .unwrap();
+        assert_eq!(rows.source, [5, 0]);
+        assert_eq!(rows.section, [0, 0]);
+    }
 
     #[test]
     fn round3_matches_numpy() {
