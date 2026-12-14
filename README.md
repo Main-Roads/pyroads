@@ -166,7 +166,8 @@ implementation was removed in 0.10. It will be removed in 1.0.
 
 #### Threads
 
-The native merge runs join groups in parallel on a Rayon thread pool. Two
+The merge, the segmenter, homogeneous segmentation, `make_segments` and
+`stretch` run their native work in parallel on a Rayon thread pool. Two
 independent pools may be active, each sized to all logical CPUs by default:
 
 | Environment variable | Controls |
@@ -175,8 +176,14 @@ independent pools may be active, each sized to all logical CPUs by default:
 | `POLARS_MAX_THREADS` | Polars' own query engine |
 
 Set both before importing `pyroads` or `polars`; each pool reads its variable
-only once, when it is created. `on_slk_intervals(..., n_jobs=4)` runs a single
-merge on a dedicated pool of that size instead.
+only once, when it is created. On a shared machine, such as a Databricks
+driver, size them so that together they do not exceed the cores available.
+
+`pyroads.set_num_threads(4)` makes every later pyroads call in the process use
+four threads (`pyroads.set_num_threads(None)` restores the default), and
+`n_jobs=4` does the same for one call, for example
+`on_slk_intervals(..., n_jobs=4)` or `cross_sections(..., n_jobs=4)`. Results
+do not depend on the number of threads.
 
 ### Fetching Main Roads WA data
 

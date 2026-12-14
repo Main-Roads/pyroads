@@ -1,6 +1,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from ._backend import __backend__, backend
+from ._threads import get_num_threads, set_num_threads
 
 
 try:
@@ -9,4 +10,4 @@ except PackageNotFoundError:  # pragma: no cover - during local editing
 	__version__ = "0.9.1"
 
 
-__all__ = ["__backend__", "__version__", "backend"]
+__all__ = ["__backend__", "__version__", "backend", "get_num_threads", "set_num_threads"]

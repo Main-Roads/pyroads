@@ -2,7 +2,7 @@
 Implementation of the Spatial Heterogeneity-based Segmentation (SHS).
 """
 
-from typing import Any
+from typing import Any, Optional
 import pandas as pd
 from ._iterative_bisection import segment_ids_by_iterative_bisection
 from ._cumulative_q import cumulative_q
@@ -13,6 +13,7 @@ def segment_ids_to_maximize_spatial_heterogeneity(
         measure:tuple[str, str],
         variable_column_names:list[str],
         allowed_segment_length_range:Any = None,
+        n_jobs: Optional[int] = None,
     )->pd.Series:
     """
     Homogeneous segmentation function for continuous variables sing the Spatial Heterogeneity Segmentation (SHS) method.
@@ -43,5 +44,6 @@ def segment_ids_to_maximize_spatial_heterogeneity(
         variable_column_names,
         allowed_segment_length_range,
         cumulative_split_statistic=cumulative_q,
+        n_jobs=n_jobs,
         goal="max",
     )

@@ -5,6 +5,7 @@ from typing import Any, List, Optional, Tuple
 import pandas
 import numpy as np
 
+from pyroads import _threads
 from pyroads._backend import native
 from . import _native_frames as frames
 
@@ -16,6 +17,7 @@ def _segment_ids(
     categories: List[str],
     measure_slk: Tuple[str, str],
     measure_true: Optional[Tuple[str, str]],
+    n_jobs: Optional[int] = None,
 ) -> Any:
     """Segment ids of ``data`` sorted by ``categories`` then the true (or SLK) start.
 
@@ -33,7 +35,7 @@ def _segment_ids(
     if keys is None:
         return _segment_ids_by_sorting(data, kind, categories, measure_slk, measure_true)
     table = frames.table(kind, [*keys, *frames.measure_columns(kind, data, measures)])
-    ids, order = native.segment_ids_frame(table, len(keys), measure_true is not None)
+    ids, order = native.segment_ids_frame(table, len(keys), measure_true is not None, _threads.resolve(n_jobs))
     if kind == "pandas":
         return pandas.Series(ids, index=data.index if len(order) == 0 else data.index[order])
     import polars as pl
@@ -90,6 +92,7 @@ def segment_by_categories_and_slk_discontinuities(
         data:Any,
         categories:List[str],
         measure_slk:Tuple[str,str],
+        n_jobs:Optional[int]=None,
     ):
     """
     Returns a series containing integer segment labels:
@@ -131,14 +134,15 @@ def segment_by_categories_and_slk_discontinuities(
     ```
     """
     
-    return _segment_ids(data, categories, measure_slk, None)
+    return _segment_ids(data, categories, measure_slk, None, n_jobs)
 
 def segment_by_categories_and_slk_true_discontinuities(
         data:Any,
         categories:List[str],
         measure_slk:Tuple[str,str],
-        measure_true:Tuple[str,str]
-    ) -> pandas.Series:
+        measure_true:Tuple[str,str],
+        n_jobs:Optional[int]=None,
+    ) -> Any:
     """
     Returns a series containing integer segment labels:
     A new 'segment' is started whenever one of the `categories` changes or
@@ -181,7 +185,7 @@ def segment_by_categories_and_slk_true_discontinuities(
 
     """
     
-    return _segment_ids(data, categories, measure_slk, measure_true)
+    return _segment_ids(data, categories, measure_slk, measure_true, n_jobs)
 
 
 
