@@ -586,7 +586,7 @@ pub(crate) fn interval_pieces<'py>(
                 .zip(&ranks)
                 .map(|(codes, ranks)| (codes.as_slice(), ranks.n))
                 .collect();
-            let (mut all, _) = encode::combine_ranks(&codes, encode::MissingRank::Drop);
+            let (mut all, _) = encode::combine_ranks(&codes, encode::MissingRank::Drop)?;
             let right_codes = all.split_off(left[0].len());
             (all, right_codes)
         };
