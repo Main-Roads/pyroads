@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, Tuple
 
 import numpy as np
 
-WORKLOADS = ["merge", "split", "segment", "xsec", "maxlen", "mcv", "make_segments", "stretch", "get_segments_gcd"]
+WORKLOADS = ["merge", "split", "segment", "xsec", "maxlen", "mcv", "make_segments", "stretch", "get_segments_gcd", "interval_merge"]
 KINDS = ["pandas", "polars"]
 ALL_KINDS = ["pandas", "polars", "object", "category"]
 SCALE = float(os.environ.get("PYROADS_BENCH_SCALE", "1"))
@@ -165,6 +165,17 @@ def build(workload: str, kind: str) -> Tuple[Callable[[], Any], int]:
         start = np.concatenate([[0.0], np.cumsum(lengths)[:-1]])
         frame = _frame(kind, {"road": np.repeat("A", 500), "s": start / 1000, "e": (start + lengths) / 1000, "v": rng.random(500)})
         return (lambda: reshape.get_segments(frame, id_vars=["road"], start="s", end="e", summarise={"v": "mean"})), 500
+    if workload == "interval_merge":
+        # 100 m left rows, 20 m right rows: a 20 m grid.
+        left = _frame(kind, {k: v for k, v in _network(rng, 200, 100, 100).items() if k not in ("true_from", "true_to")})
+        columns = _network(rng, 200, 500, 20)
+        columns["iri"] = rng.random(len(columns["road_no"]))
+        right = _frame(kind, {k: v for k, v in columns.items() if k not in ("true_from", "true_to")})
+        return (
+            lambda: reshape.interval_merge(
+                left, right, id_vars=["road_no", "carriageway"], start="slk_from", end="slk_to", summarise={"iri": "mean"}
+            )
+        ), 120_000
     raise ValueError(workload)
 
 

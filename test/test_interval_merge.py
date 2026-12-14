@@ -92,3 +92,18 @@ def test_interval_merge_summarises_each_left_row_over_its_length():
     merged = interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": "mean"}, use_ranges=False)
     assert merged[["START_SLK", "END_SLK", "surf"]].values.tolist() == [[0.0, 0.3, "X"], [0.3, 0.6, "Y"]]
     assert merged["v_mean"].tolist() == pytest.approx([5 / 3, 8 / 3])
+
+
+def test_interval_merge_does_not_stretch_rows(monkeypatch):
+    from pyroads.reshape import interval_merge
+    from pyroads.reshape._functions import interval_merge as module
+
+    def no_stretch(*args, **kwargs):
+        raise AssertionError("stretched")
+
+    monkeypatch.setattr(module, "stretch", no_stretch)
+    # One 1.001 km row makes the grid 1 m.
+    left = pd.DataFrame({"road": ["A", "A"], "s": [0.0, 1.0], "e": [1.0, 2.001]})
+    right = pd.DataFrame({"road": ["A"], "s": [0.0], "e": [1.5], "v": [2.0]})
+    result = interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": ["mean", "count", "size"]})
+    assert result[["v_mean", "v_count", "v_size"]].values.tolist() == [[2.0, 1000, 1000], [2.0, 500, 1001]]

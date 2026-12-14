@@ -1,5 +1,6 @@
 //! `make_segments` and `stretch`: measure arithmetic on whole columns.
 
+use hashbrown::HashMap;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -374,5 +375,239 @@ pub(crate) fn repeated_reductions<'py>(
         PyArray1::from_vec(py, out.max).unbind(),
         PyArray1::from_vec(py, out.first).unbind(),
         PyArray1::from_vec(py, out.last).unbind(),
+    ))
+}
+
+/// One side of an interval merge: grid cells of each row, keyed for matching.
+struct Side {
+    key: Vec<u32>,
+    start: Vec<i64>,
+    /// `secondary start - start` (0 without a secondary measure).
+    offset: Vec<i64>,
+    cells: Vec<i64>,
+    rows: Vec<usize>,
+}
+
+impl Side {
+    fn new(
+        codes: Vec<u32>,
+        columns: &[arrow_io::Column],
+        rows: Option<Vec<usize>>,
+        step: i64,
+        with_secondary: bool,
+    ) -> Result<Self, String> {
+        let start = encode::as_f64(&columns[0])?;
+        let end = encode::as_f64(&columns[1])?;
+        let secondary = if with_secondary {
+            Some(encode::as_f64(&columns[2])?)
+        } else {
+            None
+        };
+        let rows = rows.unwrap_or_else(|| (0..start.len()).collect());
+        let mut side = Side {
+            key: Vec::with_capacity(rows.len()),
+            start: Vec::with_capacity(rows.len()),
+            offset: Vec::with_capacity(rows.len()),
+            cells: Vec::with_capacity(rows.len()),
+            rows: Vec::with_capacity(rows.len()),
+        };
+        for &row in &rows {
+            let count = fixed_segment_count(start[row], end[row], step as f64) as i64;
+            if codes[row] == encode::NONE || count == 0 {
+                continue;
+            }
+            side.key.push(codes[row]);
+            side.start.push(start[row] as i64);
+            side.offset.push(
+                secondary
+                    .as_ref()
+                    .map_or(0, |values| values[row] as i64 - start[row] as i64),
+            );
+            side.cells.push(count);
+            side.rows.push(row);
+        }
+        Ok(side)
+    }
+}
+
+#[derive(Default)]
+struct Pieces {
+    left: Vec<i64>,
+    right: Vec<i64>,
+    first_cell: Vec<i64>,
+    cells: Vec<i64>,
+}
+
+/// Pieces of each left row where the set of right rows sharing its grid cells
+/// is constant: one entry per matching right row (in right row order), or
+/// one with right row -1 where none matches.
+fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
+    // Right rows that can share cells: same key, same residue of the start
+    // modulo the step and the same secondary offset, sorted by start.
+    let mut classes: HashMap<(u32, i64, i64), Vec<usize>> = HashMap::new();
+    for index in 0..right.rows.len() {
+        let class = (
+            right.key[index],
+            right.start[index].rem_euclid(step),
+            right.offset[index],
+        );
+        classes.entry(class).or_default().push(index);
+    }
+    let mut prefix_end: HashMap<(u32, i64, i64), Vec<i64>> = HashMap::new();
+    for (class, members) in classes.iter_mut() {
+        members.sort_by_key(|&index| (right.start[index], index));
+        let mut furthest = i64::MIN;
+        prefix_end.insert(
+            *class,
+            members
+                .iter()
+                .map(|&index| {
+                    furthest = furthest.max(right.start[index] + right.cells[index] * step);
+                    furthest
+                })
+                .collect(),
+        );
+    }
+    let piece_of = |index: usize| -> Pieces {
+        let mut out = Pieces::default();
+        let (start, cells) = (left.start[index], left.cells[index]);
+        let end = start + cells * step;
+        let class = (left.key[index], start.rem_euclid(step), left.offset[index]);
+        let mut matches: Vec<(i64, i64, usize)> = Vec::new();
+        if let (Some(members), Some(furthest)) = (classes.get(&class), prefix_end.get(&class)) {
+            let first = furthest.partition_point(|&reach| reach <= start);
+            let last = members.partition_point(|&member| right.start[member] < end);
+            for &member in &members[first..last.max(first)] {
+                let member_end = right.start[member] + right.cells[member] * step;
+                if member_end > start {
+                    let from = (right.start[member].max(start) - start) / step;
+                    let to = (member_end.min(end) - start) / step;
+                    matches.push((from, to, right.rows[member]));
+                }
+            }
+        }
+        let mut bounds: Vec<i64> = vec![0, cells];
+        for &(from, to, _) in &matches {
+            bounds.push(from);
+            bounds.push(to);
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        matches.sort_by_key(|&(_, _, row)| row);
+        for pair in bounds.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let mut any = false;
+            for &(match_from, match_to, row) in &matches {
+                if match_from <= from && match_to >= to {
+                    out.left.push(left.rows[index] as i64);
+                    out.right.push(row as i64);
+                    out.first_cell.push(from);
+                    out.cells.push(to - from);
+                    any = true;
+                }
+            }
+            if !any {
+                out.left.push(left.rows[index] as i64);
+                out.right.push(-1);
+                out.first_cell.push(from);
+                out.cells.push(to - from);
+            }
+        }
+        out
+    };
+    let parts = map_output(left.rows.len(), piece_of);
+    let mut pieces = Pieces::default();
+    for part in parts {
+        pieces.left.extend(part.left);
+        pieces.right.extend(part.right);
+        pieces.first_cell.extend(part.first_cell);
+        pieces.cells.extend(part.cells);
+    }
+    // Left rows whose cells overlap within a key interleave in the sort the
+    // summaries use; the caller handles those the slow way.
+    let mut order: Vec<usize> = (0..left.rows.len()).collect();
+    let sort_start = |index: usize| left.start[index] + left.offset[index];
+    order.sort_unstable_by_key(|&index| (left.key[index], sort_start(index)));
+    let overlap = order.windows(2).any(|pair| {
+        left.key[pair[0]] == left.key[pair[1]]
+            && sort_start(pair[1]) < sort_start(pair[0]) + left.cells[pair[0]] * step
+    });
+    (pieces, overlap)
+}
+
+type PiecesResult = (
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    bool,
+);
+
+/// The grid-cell overlay of `interval_merge` without making the cells. Each
+/// table holds the keys, then the start and end in metres, then (with
+/// `with_secondary`) the secondary start in metres; `*_rows` are the rows to
+/// use. Returns per piece the left row, the right row (-1 for none), the
+/// first cell within the left row and the number of cells, and whether any
+/// left rows overlap within a key.
+#[pyfunction]
+#[pyo3(signature = (left, right, n_keys, step, with_secondary, left_rows, right_rows, n_threads = 0))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interval_pieces<'py>(
+    py: Python<'py>,
+    left: &Bound<'py, PyAny>,
+    right: &Bound<'py, PyAny>,
+    n_keys: usize,
+    step: i64,
+    with_secondary: bool,
+    left_rows: Option<PyReadonlyArray1<'py, i64>>,
+    right_rows: Option<PyReadonlyArray1<'py, i64>>,
+    n_threads: usize,
+) -> PyResult<PiecesResult> {
+    let left = arrow_io::import_table(left)?;
+    let right = arrow_io::import_table(right)?;
+    let width = n_keys + 2 + with_secondary as usize;
+    if left.len() != width || right.len() != width || step <= 0 {
+        return Err(value_error(
+            "each table must hold the keys, then the measures; the step must be positive",
+        ));
+    }
+    let (left_rows, right_rows) = (input_rows(left_rows)?, input_rows(right_rows)?);
+    let run = || -> Result<(Pieces, bool), String> {
+        let keys: Vec<Vec<&arrow_io::Column>> = (0..n_keys)
+            .map(|key| vec![&left[key], &right[key]])
+            .collect();
+        let ranks = crate::segment::key_ranks(&keys)?;
+        let (left_codes, right_codes) = if n_keys == 0 {
+            (vec![0; left[0].len()], vec![0; right[0].len()])
+        } else {
+            let stacked: Vec<Vec<u32>> = ranks.iter().map(|ranks| ranks.parts.concat()).collect();
+            let codes: Vec<(&[u32], u32)> = stacked
+                .iter()
+                .zip(&ranks)
+                .map(|(codes, ranks)| (codes.as_slice(), ranks.n))
+                .collect();
+            let (mut all, _) = encode::combine_ranks(&codes, encode::MissingRank::Drop);
+            let right_codes = all.split_off(left[0].len());
+            (all, right_codes)
+        };
+        let left = Side::new(left_codes, &left[n_keys..], left_rows, step, with_secondary)?;
+        let right = Side::new(
+            right_codes,
+            &right[n_keys..],
+            right_rows,
+            step,
+            with_secondary,
+        )?;
+        Ok(interval_pieces_run(&left, &right, step))
+    };
+    let (pieces, overlap) = py
+        .detach(|| with_threads(n_threads, run).and_then(|result| result))
+        .map_err(value_error)?;
+    Ok((
+        PyArray1::from_vec(py, pieces.left).unbind(),
+        PyArray1::from_vec(py, pieces.right).unbind(),
+        PyArray1::from_vec(py, pieces.first_cell).unbind(),
+        PyArray1::from_vec(py, pieces.cells).unbind(),
+        overlap,
     ))
 }
