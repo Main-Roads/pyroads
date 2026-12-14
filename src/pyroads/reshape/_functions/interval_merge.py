@@ -26,7 +26,9 @@ def interval_merge(
 	end_true_right: Any = None,
 	split_at: Any = 'left',
 	summarise: Any = True,
-	use_ranges: Any = True):
+	use_ranges: Any = True,
+	*,
+	_validity_columns: Any = None):
 	
 	#Set all of the right and left variables depending on what parameters the user chose
 	if id_vars is not None:
@@ -75,6 +77,9 @@ def interval_merge(
 		summarise_cols = list(summarise.keys())
 	else:
 		summarise_cols = []		
+	if _validity_columns:
+		# Indicators of valid summary operands travel like summarised columns.
+		summarise_cols = summarise_cols + list(_validity_columns.values())
 	## List of ID variables
 	### Find the number of ID variables to join on
 	id_len = min(len(left_id_vars), len(right_id_vars))  # max number of mutual IDs
@@ -156,7 +161,7 @@ def interval_merge(
 		slks = []
 		joined = joined[~joined.index.duplicated(keep='first')].reset_index()
 
-	summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=id_vars, split_at=split_at, summarise=summarise)
+	summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=id_vars, split_at=split_at, summarise=summarise, _validity_columns=_validity_columns)
 	
 	# Drop the duplicates of the SLK columns caused by `get_segments` if the original ranges are being used for the segments
 	if use_ranges:

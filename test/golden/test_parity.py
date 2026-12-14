@@ -23,9 +23,7 @@ pl = pytest.importorskip("polars")
 GOLDEN = Path(__file__).with_name("data")
 
 # Polars results whose missing values are still NaN instead of null (D9).
-NAN_FOR_MISSING = {
-    "interval_merge",  # summaries need the count of valid values per group
-}
+NAN_FOR_MISSING: set = set()
 # Polars results that are wrong today, not just differently encoded.
 KNOWN_WRONG = {
 }

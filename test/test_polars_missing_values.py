@@ -8,11 +8,6 @@ from pyroads import reshape, segmenter
 
 pl = pytest.importorskip("polars")
 
-NEEDS_SUMMARY_VALIDITY = pytest.mark.xfail(
-    strict=True, reason="summaries still run on pandas, which cannot tell a missing result from NaN"
-)
-
-
 def _max_length_split(values):
     data = pl.DataFrame({
         "road": ["A"] * 3,
@@ -55,7 +50,6 @@ def test_overlay_positions_are_null_when_one_side_has_no_row():
     assert result["a"].is_nan().sum() == 0
 
 
-@NEEDS_SUMMARY_VALIDITY
 def test_summary_without_valid_values_is_null_and_arithmetic_nan_stays():
     data = pl.DataFrame({
         "road": ["A", "A", "B", "B", "C", "C"],
@@ -69,9 +63,20 @@ def test_summary_without_valid_values_is_null_and_arithmetic_nan_stays():
     assert result[2] == 4.0
 
 
-@NEEDS_SUMMARY_VALIDITY
 def test_interval_merge_summary_without_matches_is_null():
     left = pl.DataFrame({"road": ["A"] * 3, "s": [0.0, 1.0, 2.0], "e": [1.0, 2.0, 3.0]})
     right = pl.DataFrame({"road": ["A"], "s": [0.0], "e": [1.0], "v": [5.0]})
     result = reshape.interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": "max"})
     assert result["v_max"].to_list() == [5.0, None, None]
+
+
+def test_summary_callback_returning_none_is_null():
+    data = pl.DataFrame({"road": ["A", "B", "C"], "s": [0.0] * 3, "e": [1.0] * 3, "v": [1.0, 4.0, float("nan")]})
+
+    def odd(values):
+        return None if values.iloc[0] == 1.0 else values.iloc[0]
+
+    result = reshape.get_segments(data, id_vars=["road"], start="s", end="e", summarise={"v": odd})["v_odd"]
+    assert result[0] is None
+    assert result[1] == 4.0
+    assert math.isnan(result[2])
