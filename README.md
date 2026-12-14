@@ -81,7 +81,7 @@ build environment. Install a tagged release, or `main` for the latest
 unreleased changes:
 
 ```bash
-pip install git+https://github.com/Main-Roads/pyroads.git@v0.9.1
+pip install git+https://github.com/Main-Roads/pyroads.git@v0.10.0
 pip install git+https://github.com/Main-Roads/pyroads.git@main
 ```
 
