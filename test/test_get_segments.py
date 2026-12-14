@@ -3,6 +3,24 @@ import pandas as pd
 from pyroads.reshape import get_segments
 
 
+def test_pandas_summary_does_not_import_polars(monkeypatch):
+    import builtins
+    import sys
+
+    original = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        if name == "polars":
+            raise AssertionError("pandas summary imported Polars")
+        return original(name, *args, **kwargs)
+
+    data = pd.DataFrame({"road": ["A", "A"], "s": [0.0, 1.0], "e": [1.0, 2.0]})
+    monkeypatch.delitem(sys.modules, "polars", raising=False)
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    result = get_segments(data, id_vars=["road"], start="s", end="e")
+    assert result["END_SLK"].tolist() == [2.0]
+
+
 def test_without_summary_rows_keep_their_segment_id():
     data = pd.DataFrame({
         "road": ["A", "A", "A"],
