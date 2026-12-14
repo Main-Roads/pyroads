@@ -571,18 +571,31 @@ fn nan_last(left: f64, right: f64) -> std::cmp::Ordering {
     }
 }
 
-struct SegmentIds {
+/// Rows sorted for segmenting, with their segment ids.
+struct SortedSegments {
     /// Segment ids in sorted row order.
     ids: Vec<u64>,
     /// Sorted row order; empty when the rows were already sorted.
-    order: Vec<i64>,
+    order: Vec<usize>,
+    /// Rows with a missing key, by input row.
+    missing: Vec<bool>,
 }
 
-fn run_segment_ids(
+impl SortedSegments {
+    fn row(&self, position: usize) -> usize {
+        if self.order.is_empty() {
+            position
+        } else {
+            self.order[position]
+        }
+    }
+}
+
+fn sorted_segments(
     columns: &[Column],
     n_keys: usize,
     with_true: bool,
-) -> Result<SegmentIds, String> {
+) -> Result<SortedSegments, String> {
     let slk_from = encode::as_f64(&columns[n_keys])?;
     let slk_to = encode::as_f64(&columns[n_keys + 1])?;
     let true_measures = if with_true {
@@ -644,13 +657,13 @@ fn run_segment_ids(
         buckets.rows
     };
     let at = |position: usize| if sorted { position } else { order[position] };
+    let rounded = crate::rounded_thousand;
     let mut ids = Vec::with_capacity(rows);
     let mut id = 0_u64;
     for position in 0..rows {
         let row = at(position);
         if position > 0 {
             let previous = at(position - 1);
-            let rounded = crate::rounded_thousand;
             let new_segment = key[row] != key[previous]
                 || missing[row]
                 || missing[previous]
@@ -662,9 +675,10 @@ fn run_segment_ids(
         }
         ids.push(id);
     }
-    Ok(SegmentIds {
+    Ok(SortedSegments {
         ids,
-        order: order.into_iter().map(|row| row as i64).collect(),
+        order,
+        missing,
     })
 }
 
@@ -692,12 +706,245 @@ pub(crate) fn segment_ids_frame<'py>(
     }
     let result = py
         .detach(|| {
-            with_threads(n_threads, || run_segment_ids(&columns, n_keys, with_true))
+            with_threads(n_threads, || sorted_segments(&columns, n_keys, with_true))
                 .and_then(|result| result)
         })
         .map_err(value_error)?;
+    let order = result.order.into_iter().map(|row| row as i64).collect();
     Ok((
         PyArray1::from_vec(py, result.ids).unbind(),
-        PyArray1::from_vec(py, result.order).unbind(),
+        PyArray1::from_vec(py, order).unbind(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// split_rows_by_category_to_max_segment_length
+
+/// `numpy.round(value, 3)`: scale, round half to even, scale back.
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round_ties_even() / 1000.0
+}
+
+/// Smallest and largest non-NaN values, or NaN if there are none, like
+/// pandas' `min` and `max`.
+fn min_max(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values
+        .filter(|value| !value.is_nan())
+        .fold((f64::NAN, f64::NAN), |(low, high), value| {
+            (
+                if low.is_nan() || value < low {
+                    value
+                } else {
+                    low
+                },
+                if high.is_nan() || value > high {
+                    value
+                } else {
+                    high
+                },
+            )
+        })
+}
+
+#[derive(Default)]
+struct MaxLengthRows {
+    slk_from: Vec<f64>,
+    slk_to: Vec<f64>,
+    true_from: Vec<f64>,
+    true_to: Vec<f64>,
+    source: Vec<i64>,
+}
+
+/// One segment (sorted positions `start..end`) cut at multiples of
+/// `max_length`, each part matched to the source row it overlaps most.
+fn max_length_segment(
+    positions: (usize, usize),
+    segments: &SortedSegments,
+    measures: &Measures,
+    lengths: (f64, f64),
+) -> Result<MaxLengthRows, String> {
+    let (start, end) = positions;
+    let rows = || (start..end).map(|position| segments.row(position));
+    let (slk_from, _) = min_max(rows().map(|row| measures.slk_from[row]));
+    let (_, slk_to) = min_max(rows().map(|row| measures.slk_to[row]));
+    let (true_from, _) = min_max(rows().map(|row| measures.true_from[row]));
+    let (_, true_to) = min_max(rows().map(|row| measures.true_to[row]));
+    // If the SLK spacing is the same as the true spacing, the SLKs land on
+    // round multiples of the length; otherwise the true measures do.
+    let use_slk = (slk_from - slk_to) == (true_from - true_to);
+    let (from, to) = if use_slk {
+        (slk_from, slk_to)
+    } else {
+        (true_from, true_to)
+    };
+    if from > to {
+        return Err("measure from must be less than measure to".into());
+    }
+    let mut steps = Vec::new();
+    crate::linspace_steps_emit(from, to, lengths.0, lengths.1, |step| steps.push(step));
+    let rescale = |step: f64, from_a: f64, to_a: f64, from_b: f64, to_b: f64| {
+        round3((step - from_a) / (to_a - from_a) * (to_b - from_b) + from_b)
+    };
+    let mut out = MaxLengthRows::default();
+    for pair in steps.windows(2) {
+        for (step, slk, true_measure) in [
+            (pair[0], &mut out.slk_from, &mut out.true_from),
+            (pair[1], &mut out.slk_to, &mut out.true_to),
+        ] {
+            if use_slk {
+                slk.push(step);
+                true_measure.push(rescale(step, slk_from, slk_to, true_from, true_to));
+            } else {
+                slk.push(rescale(step, true_from, true_to, slk_from, slk_to));
+                true_measure.push(step);
+            }
+        }
+    }
+    // Sources keep their input order within the segment, as a stable sort by
+    // (keys, segment) leaves them.
+    let mut sources: Vec<usize> = rows().collect();
+    sources.sort_unstable();
+    let source_from: Vec<f64> = sources.iter().map(|&row| measures.true_from[row]).collect();
+    let source_to: Vec<f64> = sources.iter().map(|&row| measures.true_to[row]).collect();
+    out.source = crate::longest_overlap_positions_impl(
+        &out.true_from,
+        &out.true_to,
+        &source_from,
+        &source_to,
+    )
+    .into_iter()
+    .map(|position| {
+        if position < 0 {
+            -1
+        } else {
+            sources[position as usize] as i64
+        }
+    })
+    .collect();
+    Ok(out)
+}
+
+struct MaxLengthOutput {
+    /// Per segment: an input row holding its keys, its id and its row count.
+    segment_row: Vec<i64>,
+    segment_id: Vec<u64>,
+    counts: Vec<i64>,
+    rows: MaxLengthRows,
+}
+
+fn run_max_length(
+    columns: &[Column],
+    n_keys: usize,
+    lengths: (f64, f64),
+) -> Result<MaxLengthOutput, String> {
+    let segments = sorted_segments(columns, n_keys, true)?;
+    let measures = Measures::new(&columns[n_keys..])?;
+    // Segments as runs of equal ids; rows with a missing key are dropped,
+    // as `groupby` drops them.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for position in 1..=segments.ids.len() {
+        if position == segments.ids.len() || segments.ids[position] != segments.ids[start] {
+            if !segments.missing[segments.row(start)] {
+                runs.push((start, position));
+            }
+            start = position;
+        }
+    }
+    let results = collect_indexed(
+        runs.len(),
+        parallel_groups(runs.len(), segments.ids.len()),
+        |run| max_length_segment(runs[run], &segments, &measures, lengths),
+    );
+    let mut output = MaxLengthOutput {
+        segment_row: Vec::with_capacity(runs.len()),
+        segment_id: Vec::with_capacity(runs.len()),
+        counts: Vec::with_capacity(runs.len()),
+        rows: MaxLengthRows::default(),
+    };
+    for (&(start, _), result) in runs.iter().zip(results) {
+        let rows = result?;
+        output.segment_row.push(segments.row(start) as i64);
+        output.segment_id.push(segments.ids[start]);
+        output.counts.push(rows.source.len() as i64);
+        output.rows.slk_from.extend(rows.slk_from);
+        output.rows.slk_to.extend(rows.slk_to);
+        output.rows.true_from.extend(rows.true_from);
+        output.rows.true_to.extend(rows.true_to);
+        output.rows.source.extend(rows.source);
+    }
+    Ok(output)
+}
+
+type MaxLengthResult = (
+    Py<PyArray1<i64>>,
+    Py<PyArray1<u64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+);
+
+/// `split_rows_by_category_to_max_segment_length` in one call. `table` holds
+/// the keys, then SLK from/to and true from/to. Returns, per segment, an
+/// input row holding its keys, its id and its number of output rows; then
+/// per output row the SLK and true from/to and the input row it overlaps
+/// most (-1 for none).
+#[pyfunction]
+#[pyo3(signature = (table, n_keys, max_length, min_length, n_threads = 0))]
+pub(crate) fn max_length_frame<'py>(
+    py: Python<'py>,
+    table: &Bound<'py, PyAny>,
+    n_keys: usize,
+    max_length: f64,
+    min_length: f64,
+    n_threads: usize,
+) -> PyResult<MaxLengthResult> {
+    let columns = arrow_io::import_table(table)?;
+    if columns.len() != n_keys + 4 {
+        return Err(value_error(
+            "the table must hold the keys, then SLK and true from/to",
+        ));
+    }
+    let output = py
+        .detach(|| {
+            with_threads(n_threads, || {
+                run_max_length(&columns, n_keys, (max_length, min_length))
+            })
+            .and_then(|result| result)
+        })
+        .map_err(value_error)?;
+    let rows = output.rows;
+    Ok((
+        PyArray1::from_vec(py, output.segment_row).unbind(),
+        PyArray1::from_vec(py, output.segment_id).unbind(),
+        PyArray1::from_vec(py, output.counts).unbind(),
+        PyArray1::from_vec(py, rows.slk_from).unbind(),
+        PyArray1::from_vec(py, rows.slk_to).unbind(),
+        PyArray1::from_vec(py, rows.true_from).unbind(),
+        PyArray1::from_vec(py, rows.true_to).unbind(),
+        PyArray1::from_vec(py, rows.source).unbind(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round3_matches_numpy() {
+        // numpy.round(x, 3) for these values.
+        assert_eq!(round3(0.0005), 0.0);
+        assert_eq!(round3(0.0015), 0.002);
+        assert_eq!(round3(1.23456), 1.235);
+        assert_eq!(round3(-2.0005), -2.001);
+    }
+
+    #[test]
+    fn min_max_skips_nan() {
+        assert_eq!(min_max([2.0, f64::NAN, 1.0].into_iter()), (1.0, 2.0));
+        assert!(min_max([f64::NAN].into_iter()).0.is_nan());
+    }
 }

@@ -2292,6 +2292,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(segment::overlay_frames, m)?)?;
     m.add_function(wrap_pyfunction!(segment::check_measure, m)?)?;
     m.add_function(wrap_pyfunction!(segment::segment_ids_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(segment::max_length_frame, m)?)?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;

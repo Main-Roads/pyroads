@@ -15,12 +15,7 @@ from ._util.check_segmentation import (
     check_monotonically_increasing_segments,
     check_no_reversed_segments,
 )
-from .._dataframe import supports_pandas_and_polars
 
-split_rows_by_category_to_max_segment_length = supports_pandas_and_polars(
-    split_rows_by_category_to_max_segment_length,
-    computed=lambda arguments: [*arguments["measure_slk"], *arguments["measure_true"]],
-)
 
 __all__ = [
     "segment_by_categories_and_slk_discontinuities",

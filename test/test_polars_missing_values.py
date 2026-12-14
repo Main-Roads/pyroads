@@ -38,7 +38,6 @@ def test_carried_values_keep_nan():
     assert math.isnan(result[0])
 
 
-@pytest.mark.xfail(strict=True, reason="null and NaN in one input column need the native port's row positions")
 def test_carried_values_keep_null_and_nan_together():
     result = _max_length_split([None, float("nan"), 5.0])
     assert result.is_null().to_list() == [True, False, False]
