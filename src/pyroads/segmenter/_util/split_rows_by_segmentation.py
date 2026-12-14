@@ -122,7 +122,7 @@ def split_rows_by_segmentation(
         return result
     columns[name_original_index] = original_index
     columns[name_additional_index] = additional_index
-    return pandas.DataFrame(columns)
+    return pandas.DataFrame(columns, copy=False)
 
 
 def _key_values(segmentations: Tuple[Any, Any], name: str, key_row: np.ndarray) -> Any:

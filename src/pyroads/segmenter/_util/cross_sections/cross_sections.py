@@ -78,7 +78,7 @@ def cross_sections(
     if kind == "pandas":
         columns[out_col_name_original_index] = _inferred(segmentation.index.to_numpy()[rows])
         columns[out_col_name_overlap] = overlap
-        return pd.DataFrame(columns)
+        return pd.DataFrame(columns, copy=False)
     import polars as pl
 
     columns[out_col_name_original_index] = rows
