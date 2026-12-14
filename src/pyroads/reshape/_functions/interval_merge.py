@@ -4,6 +4,7 @@ from .get_segments import _HELPER_COLUMNS, _reducible, _runs, get_segments
 from .stretch import stretch
 from .as_metres import as_metres
 from ._rows import rows_with_two_values
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads.segmenter._util import _native_frames as frames
 import numpy as np
@@ -33,7 +34,10 @@ def interval_merge(
 	summarise: Any = True,
 	use_ranges: Any = True,
 	*,
+	n_jobs: Optional[int] = None,
 	_validity_columns: Any = None):
+	"""Join intervals and summarise them, optionally overriding native threads with `n_jobs`."""
+	n_threads = _threads.resolve(n_jobs)
 	
 	#Set all of the right and left variables depending on what parameters the user chose
 	if id_vars is not None:
@@ -159,13 +163,13 @@ def interval_merge(
 		summarised_df = _summary_without_stretching(
 			left_copy, right_copy, id_vars, segment_ids, slk_dict, (start_left, start_true_left, end_left, end_true_left),
 			(start_right, start_true_right, end_right, end_true_right), left_names == right_names, int(gcd), use_ranges,
-			split_at, summarise, _validity_columns,
+			split_at, summarise, _validity_columns, n_threads,
 		)
 	if summarised_df is None:
 		#Stretch onto a grid of `gcd` metres, keeping positions in metres so that
 		#`get_segments` sees neighbouring cells as touching.
-		left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, as_km=False)
-		right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd, as_km=False)
+		left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, as_km=False, n_jobs=n_jobs)
+		right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd, as_km=False, n_jobs=n_jobs)
 
 		# Now that they have the same names, the mutual ID variables are the same as the parameter left_id_vars to the maximum mutual length of the id_vars
 		left_stretched = left_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in left_stretched.columns])
@@ -179,7 +183,7 @@ def interval_merge(
 		else:
 			joined = joined[~joined.index.duplicated(keep='first')].reset_index()
 
-		summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=segment_ids, split_at=split_at, summarise=summarise, _validity_columns=_validity_columns)
+		summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=segment_ids, split_at=split_at, summarise=summarise, n_jobs=n_jobs, _validity_columns=_validity_columns)
 	id_vars = segment_ids
 
 	# Drop the duplicates of the SLK columns caused by `get_segments` if the original ranges are being used for the segments
@@ -216,6 +220,7 @@ def _summary_without_stretching(
 	split_at: List[str],
 	summarise: Any,
 	validity: Optional[Dict[str, str]],
+	n_threads: int,
 ) -> Optional[pd.DataFrame]:
 	"""What `get_segments` gives for the stretched and joined rows, from the
 	pieces where left rows meet right rows, without stretching. Returns None
@@ -253,7 +258,7 @@ def _summary_without_stretching(
 
 	left_rows, right_rows = rows_with_two_values(left), rows_with_two_values(right)
 	left_row, right_row, first_cell, cells, overlap = native.interval_pieces(
-		table("left", keys[0]), table("right", keys[1]), len(id_vars), step, len(starts) > 1, left_rows, right_rows
+		table("left", keys[0]), table("right", keys[1]), len(id_vars), step, len(starts) > 1, left_rows, right_rows, n_threads
 	)
 	if overlap:
 		return None
@@ -283,5 +288,5 @@ def _summary_without_stretching(
 		return None
 	return _runs(
 		pieces[segment_ids + SLKs + split_at], cells, np.arange(len(pieces)), pieces, SLKs, segment_ids, split_at,
-		step, summarise, validity,
+		step, summarise, validity, n_threads,
 	)

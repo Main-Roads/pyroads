@@ -6,6 +6,7 @@ from .stretch import stretch
 from .as_metres import as_metres
 from . import _validity
 from ._rows import rows_with_two_values
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads.segmenter._util import _native_frames as frames
 
@@ -22,6 +23,7 @@ def get_segments(
 	summarise: Union[dict, bool] = True, 
 	segment_size: Optional[int] = None,
 	*,
+	n_jobs: Optional[int] = None,
 	_validity_columns: Optional[Dict[str, str]] = None,
 	) -> Any:
 
@@ -48,6 +50,7 @@ def get_segments(
 	end (label):         Column name of the end of the segment.
 	start_true (label):  Column name of the start of the segment, in true distance.
 	end_true (label):    Column name of the end of the segment, in true distance.
+	n_jobs (int):        Native threads for this call; see `pyroads.set_num_threads`.
 	split_at (label, list of labels, or bool): Variable(s) other than the `id_vars` by which to split segments where there is discontinuity. If true, all non-reference point labels will be used. If false, splits are only done at discontinuities in `id_vars` and gaps/overlaps in the linear references.	
 	summarise (dict or bool):
 	Returns:
@@ -92,6 +95,7 @@ def get_segments(
 	1   H001   S     12.2	   12.3      Seal       0.400000         a
 	2   H001   S     12.3	   13        Seal       0.585714         c
 	"""
+	n_threads = _threads.resolve(n_jobs)
 	new_data = data
 
 	#If using point parameters, make sure they are in metres
@@ -114,11 +118,11 @@ def get_segments(
 		segment_size = int(np.gcd.reduce(lengths))
 		if summarise is True or _reducible(data, summarise):
 			result = _run_summary(
-				data, id_vars, split_at, start, end, start_true, end_true, segment_size, summarise, _validity_columns
+				data, id_vars, split_at, start, end, start_true, end_true, segment_size, summarise, _validity_columns, n_threads
 			)
 			if result is not None:
 				return result
-		new_data = stretch(data, start=start, end=end, start_true=start_true, end_true=end_true, segment_size = segment_size, as_km=False)
+		new_data = stretch(data, start=start, end=end, start_true=start_true, end_true=end_true, segment_size = segment_size, as_km=False, n_jobs=n_jobs)
 		if bool(start):
 			SLK = 'SLK'
 		if bool(start_true):
@@ -324,6 +328,7 @@ def _polars_runs(arguments: Dict[str, Any]) -> Any:
 	"""Single-measure built-in summaries can use Arrow keys and gather directly."""
 	import polars as pl
 
+	n_threads = _threads.resolve(arguments["n_jobs"])
 	left = arguments["data"] if "data" in arguments else arguments["left"]
 	right = arguments.get("right")
 	start, end = arguments["start"], arguments["end"]
@@ -381,7 +386,7 @@ def _polars_runs(arguments: Dict[str, Any]) -> Any:
 	validity = {name: name for name in outputs}
 	if right is None:
 		cells = left.select(ids + split).with_columns(pl.Series("SLK", begin))
-		return _runs(cells, lengths // step, np.arange(len(left)), left, ["SLK"], ids, split, step, summary, validity)
+		return _runs(cells, lengths // step, np.arange(len(left)), left, ["SLK"], ids, split, step, summary, validity, n_threads)
 
 	if any(left[name].dtype != right[name].dtype for name in ids):
 		return None
@@ -391,7 +396,7 @@ def _polars_runs(arguments: Dict[str, Any]) -> Any:
 	a, b, offset, counts, overlap = native.interval_pieces(
 		frames.table("polars", [*columns[0], pl.Series(begin), pl.Series(finish)]),
 		frames.table("polars", [*columns[1], pl.Series(r_start), pl.Series(r_end)]),
-		len(ids), step, False, None, None,
+		len(ids), step, False, None, None, n_threads,
 	)
 	if overlap or not len(a):
 		return None
@@ -407,7 +412,7 @@ def _polars_runs(arguments: Dict[str, Any]) -> Any:
 	if ranges:
 		pieces = pieces.with_columns(pl.Series("org_START_SLK", begin[a] / 1000), pl.Series("org_END_SLK", finish[a] / 1000))
 		ids = [*ids, "org_START_SLK", "org_END_SLK"]
-	result = _runs(pieces, counts, np.arange(len(a)), pieces, ["SLK"], ids, split, step, summary, validity)
+	result = _runs(pieces, counts, np.arange(len(a)), pieces, ["SLK"], ids, split, step, summary, validity, n_threads)
 	if result is not None and ranges:
 		result = result.drop(["START_SLK", "END_SLK"]).rename({"org_START_SLK": "START_SLK", "org_END_SLK": "END_SLK"})
 		names = list(result.columns)
@@ -424,6 +429,7 @@ def _reductions(
 	heads: np.ndarray,
 	summarise: Dict[str, Any],
 	validity: Optional[Dict[str, str]],
+	n_threads: int,
 ) -> Dict[str, np.ndarray]:
 	"""Summary columns per segment, as pandas gives them over the stretched cells."""
 	offsets = np.r_[heads, len(rows)].astype(np.int64)
@@ -442,7 +448,7 @@ def _reductions(
 		if validity and column in validity and requested - _validity.KEEP_VALUE:
 			requested.add("count")
 		if requested:
-			results.update(_built_in_reductions(frame[column].to_numpy()[rows], cells, heads, offsets, requested))
+			results.update(_built_in_reductions(frame[column].to_numpy()[rows], cells, heads, offsets, requested, n_threads))
 		for spec in specs:
 			if isinstance(spec, str):
 				out[f"{column}_{spec}"] = results[spec]
@@ -460,7 +466,7 @@ def _reductions(
 
 
 def _built_in_reductions(
-	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, offsets: np.ndarray, requested: set[str]
+	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, offsets: np.ndarray, requested: set[str], n_threads: int
 ) -> Dict[str, np.ndarray]:
 	results: Dict[str, np.ndarray] = {}
 	if requested & {"count", "mean"}:
@@ -482,7 +488,7 @@ def _built_in_reductions(
 		reducers.add("sum")
 	if reducers:
 		names = sorted(reducers)
-		reduced = native.repeated_reductions(np.ascontiguousarray(values, dtype=np.float64), cells, offsets, names)
+		reduced = native.repeated_reductions(np.ascontiguousarray(values, dtype=np.float64), cells, offsets, names, n_threads)
 		floats = dict(zip(names, reduced))
 		if "mean" in requested:
 			with np.errstate(invalid="ignore", divide="ignore"):
@@ -535,6 +541,7 @@ def _run_summary(
 	segment_size: int,
 	summarise: Any,
 	validity: Optional[Dict[str, str]],
+	n_threads: int,
 ) -> Optional[pd.DataFrame]:
 	"""The first and last stretched cell of each segment, without stretching.
 
@@ -579,7 +586,7 @@ def _run_summary(
 	cells["SLK"] = metres[start].to_numpy(dtype=np.float64)[keep]
 	if start_true is not None:
 		cells["true_SLK"] = metres[start_true].to_numpy(dtype=np.float64)[keep]
-	return _runs(cells, count[keep], np.flatnonzero(keep), frame, SLKs, id_vars, list(split_at), segment_size, summarise, validity)
+	return _runs(cells, count[keep], np.flatnonzero(keep), frame, SLKs, id_vars, list(split_at), segment_size, summarise, validity, n_threads)
 
 
 def _runs(
@@ -593,6 +600,7 @@ def _runs(
 	segment_size: int,
 	summarise: Any,
 	validity: Optional[Dict[str, str]],
+	n_threads: int,
 ) -> Any:
 	"""Segments of runs of cells, given each run's first cell and its number of cells.
 
@@ -611,7 +619,7 @@ def _runs(
 		keys.append(difference)
 	count = np.ascontiguousarray(count, dtype=np.int64)
 	bounds = native.segment_runs(frames.table(kind, keys), len(id_vars),
-		np.ascontiguousarray(cells[SLKs[0]].to_numpy(), dtype=np.float64), count, segment_size)
+		np.ascontiguousarray(cells[SLKs[0]].to_numpy(), dtype=np.float64), count, segment_size, n_threads)
 	if bounds is None or not len(bounds[0]):
 		return None
 	order, heads = bounds
@@ -624,7 +632,7 @@ def _runs(
 			if prefix == "END":
 				values = values + count[last] * segment_size
 			measures[prefix + ("_TRUE" if name == "true_SLK" else "_SLK")] = values / 1000
-	reduced = _reductions(frame, rows[order], count[order], heads, summarise, validity) if isinstance(summarise, dict) else {}
+	reduced = _reductions(frame, rows[order], count[order], heads, summarise, validity, n_threads) if isinstance(summarise, dict) else {}
 	if kind == "polars":
 		import polars as pl
 		columns = {name: cells[name].gather(first) for name in id_vars}
