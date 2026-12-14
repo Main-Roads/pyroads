@@ -156,7 +156,8 @@ jobs:
           wheel=$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)
           test -n "$wheel"
           python scripts/validate_wheel.py "$wheel" \
-            --expected-version "${{ needs.version.outputs.version }}"
+            --expected-version "${{ needs.version.outputs.version }}" \
+            ${{ matrix.python-version == '3.13' && '--polars' || '' }}
 
   publish:
     needs: [version, validate]
