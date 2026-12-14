@@ -295,6 +295,8 @@ CASES = [
             data, id_vars=["road"], start="s", end="e", split_at=["surf"], summarise={"v": ["size", "count", "mean", "max"]}
         ),
     ),
+    # 0.10.0 fixed interval_merge, which returned one row per grid cell; this
+    # golden output was rewritten then, by hand-checked values.
     Case(
         "interval_merge",
         _interval_inputs,
