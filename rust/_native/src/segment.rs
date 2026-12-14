@@ -9,8 +9,8 @@ use crate::arrow_io::{self, Column};
 use crate::checks::{self, Buckets};
 use crate::encode::{self, MissingRank, Ranks};
 use crate::{
-    CrossSectionEvents, CrossSectionRows, OverlayEvents, OverlayRows, PARALLEL_MIN_ITEMS,
-    collect_indexed, cross_sections_group, with_threads,
+    CrossSectionEvents, CrossSectionRows, OverlayRows, PARALLEL_MIN_ITEMS, collect_indexed,
+    cross_sections_group, with_threads,
 };
 
 /// A failed check: `(part, measure, check, row)`. `measure` is 0 for the
@@ -309,58 +309,45 @@ pub(crate) fn cross_sections_frame<'py>(
 /// are ordered by true measure, then row position, then type; at the same
 /// position the first segmentation's start comes first and its end last.
 fn overlay_group(rows: &[usize], n_first: usize, measures: [&Measures; 2]) -> OverlayRows {
-    let m = rows.len();
-    let locate = |event: usize| {
-        let row = rows[event % m];
-        if row < n_first {
-            (0_usize, row)
+    // Buckets preserve input order. Validation makes the alternating start
+    // and end events on each side an already sorted stream.
+    let split = rows.partition_point(|&row| row < n_first);
+    let sides = [&rows[..split], &rows[split..]];
+    let endpoint = |part: usize, event: usize| {
+        let position = sides[part][event / 2] - if part == 0 { 0 } else { n_first };
+        let m = measures[part];
+        if event % 2 == 0 {
+            (
+                m.true_from[position],
+                (position, 0, part),
+                m.slk_from[position],
+                position as i64,
+            )
         } else {
-            (1, row - n_first)
+            (
+                m.true_to[position],
+                (position, 1, 1 - part),
+                m.slk_to[position],
+                -1,
+            )
         }
     };
-    let measure = |event: usize| {
-        let (part, position) = locate(event);
-        if event < m {
-            measures[part].true_from[position]
+    let mut cursor = [0, 0];
+    let events = (0..2 * rows.len()).map(|_| {
+        let part = if cursor[0] == 2 * sides[0].len() {
+            1
+        } else if cursor[1] == 2 * sides[1].len() {
+            0
         } else {
-            measures[part].true_to[position]
-        }
-    };
-    let tie = |event: usize| {
-        let (part, position) = locate(event);
-        let is_end = (event >= m) as usize;
-        let part_key = if is_end == 0 { part } else { 1 - part };
-        (position * 2 + is_end) * 2 + part_key
-    };
-    let mut order: Vec<usize> = (0..2 * m).collect();
-    order.sort_unstable_by(|&a, &b| measure(a).total_cmp(&measure(b)).then(tie(a).cmp(&tie(b))));
-    let mut measure_true = Vec::with_capacity(2 * m);
-    let mut measure_slk = Vec::with_capacity(2 * m);
-    let mut event_type = Vec::with_capacity(2 * m);
-    let mut df_num = Vec::with_capacity(2 * m);
-    let mut position_of = Vec::with_capacity(2 * m);
-    for &event in &order {
-        let (part, position) = locate(event);
-        let is_end = event >= m;
-        measure_true.push(measure(event));
-        measure_slk.push(if is_end {
-            measures[part].slk_to[position]
-        } else {
-            measures[part].slk_from[position]
-        });
-        event_type.push(is_end as i64);
-        df_num.push(part as i64);
-        position_of.push(position as i64);
-    }
-    drop(order);
-    OverlayEvents {
-        measure_true: &measure_true,
-        measure_slk: &measure_slk,
-        event_type: &event_type,
-        df_num: &df_num,
-        original_index: &position_of,
-    }
-    .sweep(0, 2 * m)
+            let a = endpoint(0, cursor[0]);
+            let b = endpoint(1, cursor[1]);
+            usize::from(a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_gt())
+        };
+        let (measure, _, slk, position) = endpoint(part, cursor[part]);
+        cursor[part] += 1;
+        (measure, slk, part, position)
+    });
+    OverlayRows::sweep(events)
 }
 
 struct OverlayOutput {

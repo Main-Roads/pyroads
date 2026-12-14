@@ -481,6 +481,7 @@ impl OverlayRows {
 /// Sorted from/to events of two segmentations for one or more groups.
 /// `event_type` is 0 for a from event and 1 for a to event; `df_num` is 0 for
 /// the original segmentation and 1 for the additional one.
+#[cfg(test)]
 struct OverlayEvents<'a> {
     measure_true: &'a [f64],
     measure_slk: &'a [f64],
@@ -489,11 +490,29 @@ struct OverlayEvents<'a> {
     original_index: &'a [i64],
 }
 
-impl<'a> OverlayEvents<'a> {
+#[cfg(test)]
+impl OverlayEvents<'_> {
     /// Sweep events `start..end` and emit one row per interval covered by
     /// either segmentation.
     fn sweep(&self, start: usize, end: usize) -> OverlayRows {
-        let capacity = (end - start).saturating_sub(1);
+        OverlayRows::sweep((start..end).map(|i| {
+            (
+                self.measure_true[i],
+                self.measure_slk[i],
+                self.df_num[i] as usize,
+                if self.event_type[i] == 0 {
+                    self.original_index[i]
+                } else {
+                    -1
+                },
+            )
+        }))
+    }
+}
+
+impl OverlayRows {
+    fn sweep(events: impl Iterator<Item = (f64, f64, usize, i64)>) -> Self {
+        let capacity = events.size_hint().0 / 2;
         let mut rows = OverlayRows {
             true_from: Vec::with_capacity(capacity),
             true_to: Vec::with_capacity(capacity),
@@ -502,39 +521,24 @@ impl<'a> OverlayEvents<'a> {
             original_index: Vec::with_capacity(capacity),
             additional_index: Vec::with_capacity(capacity),
         };
-        let mut original_index = -1_i64;
-        let mut additional_index = -1_i64;
+        let mut active = [-1_i64; 2];
         let mut last_true = 0.0;
         let mut last_slk = 0.0;
 
-        for row_index in start..end {
-            let current_true = self.measure_true[row_index];
-            let current_slk = self.measure_slk[row_index];
-            if row_index > start
-                && current_true - last_true > 0.0
+        for (current_true, current_slk, part, position) in events {
+            if current_true - last_true > 0.0
                 && current_slk - last_slk > 0.0
-                && (original_index >= 0 || additional_index >= 0)
+                && (active[0] >= 0 || active[1] >= 0)
             {
                 rows.true_from.push(last_true);
                 rows.true_to.push(current_true);
                 rows.slk_from.push(last_slk);
                 rows.slk_to.push(current_slk);
-                rows.original_index.push(original_index);
-                rows.additional_index.push(additional_index);
+                rows.original_index.push(active[0]);
+                rows.additional_index.push(active[1]);
             }
 
-            if self.event_type[row_index] == 0 {
-                if self.df_num[row_index] == 0 {
-                    original_index = self.original_index[row_index];
-                } else {
-                    additional_index = self.original_index[row_index];
-                }
-            } else if self.df_num[row_index] == 0 {
-                original_index = -1;
-            } else {
-                additional_index = -1;
-            }
-
+            active[part] = position;
             last_true = current_true;
             last_slk = current_slk;
         }
