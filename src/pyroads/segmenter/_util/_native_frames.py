@@ -176,6 +176,14 @@ def segmentation_table(kind: str, data: Any, categories: Sequence[str], measures
     return table(kind, [*keys, *values])
 
 
+def polars_group_rows(rows: np.ndarray, counts: np.ndarray) -> Any:
+    """Expand group positions only after converting to the Polars index width."""
+    import polars as pl
+
+    positions = pl.Series(rows).cast(pl.get_index_type())
+    return pl.Series(np.repeat(positions.to_numpy(), counts))
+
+
 def gather(frame: Any, name: str, rows: np.ndarray) -> Any:
     """Column ``name`` at row positions ``rows``, for a new frame of the same kind."""
     if isinstance(frame, pd.DataFrame):

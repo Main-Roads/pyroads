@@ -88,7 +88,7 @@ def split_rows_by_segmentation(
         frames.table(kind, [*frame_keys, *frames.measure_columns(kind, frame, [*measure_slk, *measure_true])])
         for frame_keys, frame in zip(keys, segmentations)
     ]
-    failure, true_from, true_to, slk_from, slk_to, original_index, additional_index, key_row = native.overlay_frames(
+    failure, true_from, true_to, slk_from, slk_to, original_index, additional_index, key_row, counts = native.overlay_frames(
         *tables, len(categories), relax_slk_checks, _threads.resolve(n_jobs)
     )
     if failure is not None:
@@ -100,7 +100,7 @@ def split_rows_by_segmentation(
     if kind == "polars":
         import polars as pl
 
-        positions = pl.Series(key_row).cast(pl.get_index_type())
+        positions = frames.polars_group_rows(key_row, counts)
         first_only = not len(key_row) or key_row.max() < len(original_segmentation)
         columns: dict[str, Any] = {}
         for category in categories:
@@ -113,6 +113,7 @@ def split_rows_by_segmentation(
             columns[category] = stacked.gather(positions)
         del positions
     else:
+        key_row = np.repeat(key_row, counts)
         columns = {category: _key_values(segmentations, category, key_row) for category in categories}
     del key_row
     columns[measure_slk[0]] = slk_from
