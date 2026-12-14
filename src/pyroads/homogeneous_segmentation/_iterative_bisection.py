@@ -9,6 +9,8 @@ import pandas as pd
 from ._cumulative_p import cumulative_p
 from ._cumulative_q import cumulative_q
 from pyroads._backend import native
+from pyroads._dataframe import supports_pandas_and_polars
+from pyroads.segmenter._util import _native_frames as frames
 
 from ._optimal_bisections import optimal_bisections
 
@@ -20,14 +22,62 @@ def segment_ids_by_iterative_bisection(
     allowed_segment_length_range: Any,
     cumulative_split_statistic: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
     goal: Literal["min", "max"],
-) -> pd.Series:
+) -> Any:
     """Bisect the rows, sorted by measure start, until no segment exceeds the maximum length.
 
-    Returns 1-based segment ids aligned with ``data.index``. Rows with a
-    missing value in ``variable_column_names`` are left out of the
-    segmentation and get ``<NA>`` (the result then has the nullable ``Int64``
-    dtype); otherwise the result is ``int64``.
+    Returns 1-based segment ids aligned with ``data.index`` (for a Polars
+    ``data``, a Polars Series in row order). Rows with a missing value in
+    ``variable_column_names`` are left out of the segmentation and get
+    ``<NA>`` (the result then has the nullable ``Int64`` dtype; null for
+    Polars); otherwise the result is ``int64``.
     """
+    kind = frames.kind_of(data)
+    columns = [*measure, *variable_column_names]
+    if cumulative_split_statistic not in (cumulative_p, cumulative_q) or not all(
+        frames.is_numeric(data, name) for name in columns
+    ):
+        return _by_pandas(
+            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal
+        )
+    rows = native.homogeneous_rows(frames.table(kind, frames.measure_columns(kind, data, columns)))
+    # pandas reductions, so the totals compare as they always have.
+    length_series = pd.Series(rows.lengths())
+    if allowed_segment_length_range is None:
+        allowed_segment_length_range = (length_series.min(), length_series.sum())
+    min_allowed_length, max_allowed_length = allowed_segment_length_range
+    split = not length_series.sum() <= max_allowed_length
+    if split and not rows.supported:
+        return _by_pandas(
+            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal
+        )
+    ids = rows.segment_ids(
+        split,
+        float(min_allowed_length),
+        float(max_allowed_length),
+        0 if cumulative_split_statistic is cumulative_p else 1,
+        0 if goal == "min" else 1,
+    )
+    kept = ids > 0
+    if kind == "polars":
+        import polars as pl
+
+        result = pl.Series("", ids, dtype=pl.Int64)
+        return result if kept.all() else result.scatter(np.flatnonzero(~kept), None)
+    if kept.all():
+        return pd.Series(ids, index=data.index)
+    return pd.Series(pd.arrays.IntegerArray(ids, ~kept), index=data.index)
+
+
+def _segment_ids_by_pandas(
+    data: Any,
+    measure: tuple[str, str],
+    variable_column_names: list[str],
+    allowed_segment_length_range: Any,
+    cumulative_split_statistic: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
+    goal: Literal["min", "max"],
+) -> pd.Series:
+    """The pandas implementation, for rows the native one does not take:
+    non-numeric columns, measures with ties or non-finite lengths."""
     measure_start, measure_end = measure
     frame = (
         data
@@ -155,3 +205,6 @@ def _aligned(data: Any, positions: npt.NDArray[np.int64], segment_id: npt.NDArra
     values = pd.array(np.full(len(data), pd.NA), dtype="Int64")
     values[positions] = segment_id
     return pd.Series(values, index=data.index)
+
+
+_by_pandas = supports_pandas_and_polars(_segment_ids_by_pandas)
