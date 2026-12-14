@@ -341,17 +341,23 @@ def _reductions(
 	validity: Optional[Dict[str, str]],
 ) -> Dict[str, np.ndarray]:
 	"""Summary columns per segment, as pandas gives them over the stretched cells."""
-	tails = np.r_[heads[1:], len(rows)] - 1
 	offsets = np.r_[heads, len(rows)].astype(np.int64)
-	cells = count.astype(np.int64)
-	size = np.add.reduceat(cells, heads) if len(heads) else np.zeros(0, dtype=np.int64)
+	cells = count.astype(np.int64, copy=False)
+	size = None
 	out: Dict[str, np.ndarray] = {}
 	for column, specs in summarise.items():
 		specs = specs if isinstance(specs, list) else [specs]
 		named = [spec for spec in specs if isinstance(spec, str)]
 		results: Dict[str, np.ndarray] = {}
-		if named:
-			results = _built_in_reductions(frame[column].to_numpy()[rows], cells, heads, tails, offsets, size)
+		if "size" in named:
+			if size is None:
+				size = np.add.reduceat(cells, heads)
+			results["size"] = size
+		requested = set(named) - {"size"}
+		if validity and column in validity and requested - _validity.KEEP_VALUE:
+			requested.add("count")
+		if requested:
+			results.update(_built_in_reductions(frame[column].to_numpy()[rows], cells, heads, offsets, requested))
 		for spec in specs:
 			if isinstance(spec, str):
 				out[f"{column}_{spec}"] = results[spec]
@@ -360,10 +366,8 @@ def _reductions(
 				out[f"{column}_{_spec_name(spec)}"] = values
 				if missing is not None:
 					out[_validity.mask_column(f"{column}_{_spec_name(spec)}")] = missing
-		if validity and column in validity:
-			# NaN where a join found no row, which counts as no value.
-			indicator = np.nan_to_num(frame[validity[column]].to_numpy(dtype=np.float64)[rows])
-			invalid = np.add.reduceat(indicator * cells, heads) == 0
+		if validity and column in validity and "count" in results:
+			invalid = results["count"] == 0
 			for spec in named:
 				if spec not in _validity.KEEP_VALUE:
 					out[_validity.mask_column(f"{column}_{spec}")] = invalid
@@ -371,25 +375,37 @@ def _reductions(
 
 
 def _built_in_reductions(
-	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, tails: np.ndarray, offsets: np.ndarray, size: np.ndarray
+	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, offsets: np.ndarray, requested: set[str]
 ) -> Dict[str, np.ndarray]:
 	from pyroads._backend import native
 
-	total, valid, low, high, first, last = native.repeated_reductions(
-		np.ascontiguousarray(values, dtype=np.float64), cells, offsets
-	)
-	with np.errstate(invalid="ignore", divide="ignore"):
-		results = {"mean": np.where(valid > 0, total / np.maximum(valid, 1), np.nan), "count": valid, "size": size}
+	results: Dict[str, np.ndarray] = {}
+	if requested & {"count", "mean"}:
+		results["count"] = np.add.reduceat(np.where(np.isnan(values), 0, cells), heads)
+	reducers = requested - {"count", "mean"}
 	if values.dtype.kind == "i":
-		results.update(
-			sum=np.add.reduceat(values * cells, heads),
-			min=np.minimum.reduceat(values, heads),
-			max=np.maximum.reduceat(values, heads),
-			first=values[heads],
-			last=values[tails],
-		)
-	else:
-		results.update(sum=total, min=low, max=high, first=first, last=last)
+		if "sum" in requested:
+			results["sum"] = np.add.reduceat(values * cells, heads)
+		if "min" in requested:
+			results["min"] = np.minimum.reduceat(values, heads)
+		if "max" in requested:
+			results["max"] = np.maximum.reduceat(values, heads)
+		if "first" in requested:
+			results["first"] = values[heads]
+		if "last" in requested:
+			results["last"] = values[offsets[1:] - 1]
+		reducers = set()
+	if "mean" in requested:
+		reducers.add("sum")
+	if reducers:
+		names = sorted(reducers)
+		reduced = native.repeated_reductions(np.ascontiguousarray(values, dtype=np.float64), cells, offsets, names)
+		floats = dict(zip(names, reduced))
+		if "mean" in requested:
+			with np.errstate(invalid="ignore", divide="ignore"):
+				results["mean"] = floats["sum"] / results["count"]
+		if values.dtype.kind != "i":
+			results.update(floats)
 	return results
 
 
