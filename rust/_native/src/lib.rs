@@ -1063,6 +1063,12 @@ fn split_by_offsets<'a, T>(
     chunks
 }
 
+fn output_length<T>(rows: usize, width: usize) -> Result<usize, String> {
+    rows.checked_mul(width)
+        .filter(|&n| std::alloc::Layout::array::<T>(n).is_ok())
+        .ok_or_else(|| "output exceeds the addressable array size".into())
+}
+
 fn check_offsets(name: &str, offsets: &[usize], total: usize) -> Result<(), String> {
     if offsets.first() != Some(&0) || offsets.last() != Some(&total) {
         return Err(format!("{name} must start at 0 and end at {total}"));
@@ -1416,6 +1422,8 @@ impl MergeInputs<'_> {
 
     /// Return row-major results in target order.
     fn run(self) -> Result<(Vec<f64>, Vec<i64>), String> {
+        output_length::<f64>(self.n_targets, self.agg_types.len())?;
+        output_length::<i64>(self.n_targets, self.sorted_categories.len())?;
         let target_order = self.target_order.as_deref();
         let data_order = self.data_order.as_deref();
         let sorted_target_starts = gather(self.target_starts, target_order);
@@ -1475,6 +1483,7 @@ type MergeFramesResult = (
 );
 
 type IdPair = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
+type Boundaries = (Py<PyArray1<f64>>, Py<PyArray1<i64>>);
 
 /// Shared group ids for the rows of two tables of key columns (-1 where a key
 /// is missing); used to test the encoder against pandas.
@@ -1811,7 +1820,7 @@ fn linspace_steps_batch<'py>(
     measure_to: PyReadonlyArray1<'py, f64>,
     multiples: PyReadonlyArray1<'py, f64>,
     minimum_lengths: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i64>>)> {
+) -> PyResult<Boundaries> {
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
     let multiples = multiples.as_slice()?;
@@ -1849,6 +1858,7 @@ fn linspace_steps_batch<'py>(
                 })
             })
         })
+        .and_then(|result| result)
         .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, values).unbind(),
@@ -1863,7 +1873,7 @@ fn fixed_segment_count(start: f64, end: f64, segment_length: f64) -> usize {
 
 /// Allocate one output buffer for rows of known sizes and fill each row's
 /// slice with `fill(row, slice)`, in parallel for large inputs.
-fn fill_rows<T, F>(counts: &[usize], fill: F) -> (Vec<T>, Vec<i64>)
+fn fill_rows<T, F>(counts: &[usize], fill: F) -> Result<(Vec<T>, Vec<i64>), String>
 where
     T: Default + Clone + Send,
     F: Fn(usize, &mut [T]) + Sync + Send,
@@ -1871,9 +1881,18 @@ where
     let mut offsets = Vec::with_capacity(counts.len() + 1);
     offsets.push(0_usize);
     for &count in counts {
-        offsets.push(offsets[offsets.len() - 1] + count);
+        offsets.push(
+            offsets[offsets.len() - 1]
+                .checked_add(count)
+                .ok_or("output row count overflow")?,
+        );
     }
-    let mut values = vec![T::default(); offsets[counts.len()]];
+    let total = output_length::<T>(offsets[counts.len()], 1)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(total)
+        .map_err(|err| format!("cannot allocate {total} output values: {err}"))?;
+    values.resize(total, T::default());
     let chunks = split_by_offsets(&mut values, &offsets, 1);
     let work = |(row, chunk): (usize, &mut [T])| fill(row, chunk);
     if counts.len() >= PARALLEL_MIN_ITEMS {
@@ -1881,10 +1900,10 @@ where
     } else {
         chunks.into_iter().enumerate().for_each(work);
     }
-    (
+    Ok((
         values,
         offsets.into_iter().map(|offset| offset as i64).collect(),
-    )
+    ))
 }
 
 fn check_fixed_segment_input(
@@ -1906,7 +1925,7 @@ fn fixed_segment_boundaries_batch<'py>(
     measure_from: PyReadonlyArray1<'py, f64>,
     measure_to: PyReadonlyArray1<'py, f64>,
     segment_length: f64,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<i64>>)> {
+) -> PyResult<Boundaries> {
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
     check_fixed_segment_input(measure_from, measure_to, segment_length)?;
@@ -1916,8 +1935,12 @@ fn fixed_segment_boundaries_batch<'py>(
                 let counts: Vec<usize> = measure_from
                     .iter()
                     .zip(measure_to)
-                    .map(|(&start, &end)| fixed_segment_count(start, end, segment_length) + 1)
-                    .collect();
+                    .map(|(&start, &end)| {
+                        fixed_segment_count(start, end, segment_length)
+                            .checked_add(1)
+                            .ok_or("boundary count overflow")
+                    })
+                    .collect::<Result<_, _>>()?;
                 fill_rows(&counts, |row, boundaries: &mut [f64]| {
                     let start = measure_from[row];
                     let last = boundaries.len() - 1;
@@ -1928,6 +1951,7 @@ fn fixed_segment_boundaries_batch<'py>(
                 })
             })
         })
+        .and_then(|result| result)
         .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, values).unbind(),
@@ -1941,7 +1965,7 @@ fn fixed_segment_rows<'py>(
     measure_from: PyReadonlyArray1<'py, f64>,
     measure_to: PyReadonlyArray1<'py, f64>,
     segment_length: f64,
-) -> PyResult<(Py<PyArray1<i64>>, Py<PyArray1<i64>>)> {
+) -> PyResult<IdPair> {
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
     check_fixed_segment_input(measure_from, measure_to, segment_length)?;
@@ -1955,15 +1979,16 @@ fn fixed_segment_rows<'py>(
                     .collect();
                 let (source_indices, _) = fill_rows(&counts, |row, sources: &mut [i64]| {
                     sources.fill(row as i64);
-                });
+                })?;
                 let (part_indices, _) = fill_rows(&counts, |_, parts: &mut [i64]| {
                     for (part, value) in parts.iter_mut().enumerate() {
                         *value = part as i64;
                     }
-                });
-                (source_indices, part_indices)
+                })?;
+                Ok((source_indices, part_indices))
             })
         })
+        .and_then(|result| result)
         .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, source_indices).unbind(),
@@ -2656,11 +2681,19 @@ mod tests {
             for (part, value) in slice.iter_mut().enumerate() {
                 *value = row as i64 * 10 + part as i64;
             }
-        });
+        })
+        .unwrap();
         assert_eq!(values, vec![0, 1, 20, 21, 22]);
         assert_eq!(offsets, vec![0, 2, 2, 5]);
         assert_eq!(fixed_segment_count(0.0, 250.0, 100.0), 3);
         assert_eq!(fixed_segment_count(5.0, 5.0, 100.0), 0);
+    }
+
+    #[test]
+    fn oversized_outputs_fail_before_allocation() {
+        assert!(output_length::<f64>(usize::MAX / 2, 3).is_err());
+        assert!(output_length::<f64>(usize::MAX / 8, 1).is_err());
+        assert!(fill_rows(&[usize::MAX, 1], |_, _: &mut [i64]| unreachable!()).is_err());
     }
 
     #[test]

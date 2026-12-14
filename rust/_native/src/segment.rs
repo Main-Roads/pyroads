@@ -121,7 +121,7 @@ fn cross_section_group(
 ) -> Result<(CrossSectionRows, i64), String> {
     let m = rows.len();
     let row = |event: usize| rows[event % m];
-    let mut order: Vec<usize> = (0..2 * m).collect();
+    let mut order: Vec<usize> = (0..crate::output_length::<usize>(m, 2)?).collect();
     let measure = |event: usize| {
         if event < m {
             measures.true_from[row(event)]
@@ -346,7 +346,7 @@ fn overlay_group(rows: &[usize], n_first: usize, measures: [&Measures; 2]) -> Ov
     let endpoint = |part: usize, event: usize| {
         let position = sides[part][event / 2] - if part == 0 { 0 } else { n_first };
         let m = measures[part];
-        if event % 2 == 0 {
+        if event.is_multiple_of(2) {
             (
                 m.true_from[position],
                 (position, 0, part),
