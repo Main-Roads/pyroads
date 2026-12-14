@@ -42,13 +42,16 @@ def segment_ids_by_iterative_bisection(
         return _by_pandas(
             data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal, n_threads
         )
-    rows = native.homogeneous_rows(frames.table(kind, frames.measure_columns(kind, data, columns)))
+    rows = native.homogeneous_rows(
+        frames.table(kind, frames.measure_columns(kind, data, columns)), allowed_segment_length_range is None
+    )
     # pandas reductions, so the totals compare as they always have.
-    length_series = pd.Series(rows.lengths())
+    length_series = pd.Series(rows.lengths(), copy=False)
+    total = length_series.sum()
     if allowed_segment_length_range is None:
-        allowed_segment_length_range = (length_series.min(), length_series.sum())
+        allowed_segment_length_range = (length_series.min(), total)
     min_allowed_length, max_allowed_length = allowed_segment_length_range
-    split = not length_series.sum() <= max_allowed_length
+    split = not total <= max_allowed_length
     if split and not rows.supported:
         return _by_pandas(
             data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal, n_threads

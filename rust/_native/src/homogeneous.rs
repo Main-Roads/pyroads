@@ -13,12 +13,11 @@ fn round10(value: f64) -> f64 {
     (value * 1e10).round_ties_even() / 1e10
 }
 
-/// The rows of a frame without missing variables, sorted by measure start,
-/// with their lengths and variables gathered once.
+/// The rows of a frame without missing variables. Keep the Arrow owners
+/// alive until we know whether bisection needs a dense variable matrix.
 #[pyclass(frozen, module = "pyroads._native")]
 pub(crate) struct HomogeneousRows {
-    /// `(n_variables, n_rows)`, row-major.
-    variables: Vec<f64>,
+    variables: Vec<arrow_io::Column>,
     lengths: Vec<f64>,
     /// Lengths in units of 1e-10 as a prefix sum, when they are all finite
     /// and small enough to add exactly.
@@ -35,9 +34,11 @@ pub(crate) struct HomogeneousRows {
 /// segmentation. Rows with a missing variable are left out; the others are
 /// sorted by start, missing starts last.
 #[pyfunction]
+#[pyo3(signature = (table, automatic=false))]
 pub(crate) fn homogeneous_rows<'py>(
     py: Python<'py>,
     table: &Bound<'py, PyAny>,
+    automatic: bool,
 ) -> PyResult<HomogeneousRows> {
     let columns = arrow_io::import_table(table)?;
     if columns.len() < 2 {
@@ -45,10 +46,12 @@ pub(crate) fn homogeneous_rows<'py>(
             "the table must hold the measure start and end, then variables",
         ));
     }
-    py.detach(|| -> Result<HomogeneousRows, String> {
+    py.detach(move || -> Result<HomogeneousRows, String> {
+        let mut columns = columns;
+        let variable_columns = columns.split_off(2);
         let start = encode::as_f64(&columns[0])?;
         let end = encode::as_f64(&columns[1])?;
-        let variables = columns[2..]
+        let variables = variable_columns
             .iter()
             .map(encode::as_f64)
             .collect::<Result<Vec<_>, _>>()?;
@@ -56,10 +59,30 @@ pub(crate) fn homogeneous_rows<'py>(
         let mut order: Vec<usize> = (0..n_input)
             .filter(|&row| variables.iter().all(|values| !values[row].is_nan()))
             .collect();
-        order.sort_by(|&a, &b| match (start[a].is_nan(), start[b].is_nan()) {
+        drop(variables);
+        // The automatic maximum is the total itself, so no finite dataset
+        // can split. Preserve the pandas path for non-finite lengths.
+        if automatic
+            && order
+                .iter()
+                .all(|&i| round10(end[i] - start[i]).is_finite())
+        {
+            return Ok(HomogeneousRows {
+                variables: Vec::new(),
+                lengths: Vec::new(),
+                length_units: None,
+                order,
+                n_input,
+                ties: false,
+            });
+        }
+        let compare = |&a: &usize, &b: &usize| match (start[a].is_nan(), start[b].is_nan()) {
             (false, false) => start[a].total_cmp(&start[b]),
             (left, right) => left.cmp(&right),
-        });
+        };
+        if !order.is_sorted_by(|a, b| !compare(a, b).is_gt()) {
+            order.sort_by(compare);
+        }
         let ties = order
             .windows(2)
             .any(|pair| start[pair[0]] == start[pair[1]]);
@@ -80,12 +103,8 @@ pub(crate) fn homogeneous_rows<'py>(
             }
             prefix
         });
-        let mut gathered = Vec::with_capacity(variables.len() * order.len());
-        for values in &variables {
-            gathered.extend(order.iter().map(|&row| values[row]));
-        }
         Ok(HomogeneousRows {
-            variables: gathered,
+            variables: variable_columns,
             lengths,
             length_units,
             order,
@@ -125,26 +144,36 @@ impl HomogeneousRows {
     ) -> PyResult<Bound<'py, PyArray1<i64>>> {
         let n_rows = self.lengths.len();
         let splits = match (&self.length_units, split && n_rows >= 2) {
-            (Some(length_units), true) => {
-                let splitter = HomogeneousSplitter {
-                    variables: &self.variables,
-                    lengths: &self.lengths,
-                    length_units,
-                    minimum_segment_length,
-                    maximum_segment_length,
-                    q_statistic: statistic == 1,
-                    maximize: goal != 0,
-                };
-                py.detach(|| {
-                    with_threads(n_threads, || {
+            (Some(length_units), true) => py
+                .detach(|| {
+                    with_threads(n_threads, || -> Result<_, String> {
+                        let mut variables = Vec::with_capacity(self.variables.len() * n_rows);
+                        let in_order = n_rows == self.n_input && self.order.is_sorted();
+                        for column in &self.variables {
+                            let values = encode::as_f64(column)?;
+                            if in_order {
+                                variables.extend_from_slice(&values);
+                            } else {
+                                variables.extend(self.order.iter().map(|&row| values[row]));
+                            }
+                        }
+                        let splitter = HomogeneousSplitter {
+                            variables: &variables,
+                            lengths: &self.lengths,
+                            length_units,
+                            minimum_segment_length,
+                            maximum_segment_length,
+                            q_statistic: statistic == 1,
+                            maximize: goal != 0,
+                        };
                         let mut splits = Vec::new();
                         splitter.split(0, n_rows, &mut splits);
                         splits.sort_unstable();
-                        splits
+                        Ok(splits)
                     })
                 })
                 .map_err(value_error)?
-            }
+                .map_err(value_error)?,
             (None, true) => return Err(value_error("these rows need the pandas implementation")),
             _ => Vec::new(),
         };
