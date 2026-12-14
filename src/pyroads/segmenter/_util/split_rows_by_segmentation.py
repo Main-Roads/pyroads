@@ -97,21 +97,31 @@ def split_rows_by_segmentation(
             raise_linear_index_failure(check, measure_true if measure else measure_slk)
         raise_ordered_failure(check, segmentations[part], measure_true, categories, row)
 
-    columns: dict[str, Any] = {
-        category: _key_values(segmentations, category, key_row) for category in categories
-    }
+    if kind == "polars":
+        import polars as pl
+
+        positions = pl.Series(key_row).cast(pl.get_index_type())
+        first_only = not len(key_row) or key_row.max() < len(original_segmentation)
+        columns: dict[str, Any] = {}
+        for category in categories:
+            left = original_segmentation[category]
+            right = additional_segmentation[category]
+            if left.dtype != right.dtype:
+                stacked = pl.concat([left.to_frame(), right.to_frame()], how="vertical_relaxed")[category]
+            else:
+                stacked = left if first_only else pl.concat([left, right], rechunk=False)
+            columns[category] = stacked.gather(positions)
+        del positions
+    else:
+        columns = {category: _key_values(segmentations, category, key_row) for category in categories}
+    del key_row
     columns[measure_slk[0]] = slk_from
     columns[measure_slk[1]] = slk_to
     columns[measure_true[0]] = true_from
     columns[measure_true[1]] = true_to
-    # TODO: `name_original_index` and `name_additional_index` would be integers if every row had a value.
-    original_index = np.where(original_index >= 0, original_index, np.nan)
-    additional_index = np.where(additional_index >= 0, additional_index, np.nan)
     if kind == "polars":
-        import polars as pl
-
-        columns[name_original_index] = pl.Series(original_index).fill_nan(None)
-        columns[name_additional_index] = pl.Series(additional_index).fill_nan(None)
+        columns[name_original_index] = pl.Series(original_index, nan_to_null=True)
+        columns[name_additional_index] = pl.Series(additional_index, nan_to_null=True)
         return pl.DataFrame(columns)
     if len(true_from) == 0:
         result: Any = pandas.DataFrame(
@@ -131,13 +141,8 @@ def _key_values(segmentations: Tuple[Any, Any], name: str, key_row: np.ndarray) 
     n_first = len(first)
     if frames.dtype_of(first, name) != frames.dtype_of(second, name):
         # The stacked column has the two columns' common type.
-        if isinstance(first, pandas.DataFrame):
-            stacked = pandas.concat([first[name], second[name]], ignore_index=True)
-            return frames.gather(pandas.DataFrame({name: stacked}), name, key_row)
-        import polars as pl
-
-        stacked = pl.concat([first.select(name), second.select(name)], how="vertical_relaxed")
-        return frames.gather(stacked, name, key_row)
+        stacked = pandas.concat([first[name], second[name]], ignore_index=True)
+        return frames.gather(pandas.DataFrame({name: stacked}), name, key_row)
     in_first = key_row < n_first
     if in_first.all():
         return frames.gather(first, name, key_row)
@@ -146,12 +151,8 @@ def _key_values(segmentations: Tuple[Any, Any], name: str, key_row: np.ndarray) 
     head = frames.gather(first, name, key_row[in_first])
     tail = frames.gather(second, name, key_row[~in_first] - n_first)
     order = np.argsort(np.concatenate([np.flatnonzero(in_first), np.flatnonzero(~in_first)]))
-    if isinstance(first, pandas.DataFrame):
-        joined = pandas.concat([pandas.Series(head), pandas.Series(tail)], ignore_index=True).take(order)
-        return joined.reset_index(drop=True)
-    import polars as pl
-
-    return pl.concat([head, tail]).gather(order)
+    joined = pandas.concat([pandas.Series(head), pandas.Series(tail)], ignore_index=True).take(order)
+    return joined.reset_index(drop=True)
 
 
 def _check_range_indexes(original_segmentation: Any, additional_segmentation: Any) -> None:
