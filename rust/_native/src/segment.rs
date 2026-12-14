@@ -32,10 +32,12 @@ pub(crate) fn key_ranks(keys: &[Vec<&Column>]) -> Result<Vec<Ranks>, String> {
     };
     // Cheap category lookups do not warrant retaining a full row buffer
     // in each worker's allocator across repeated calls.
-    if keys
-        .iter()
-        .flatten()
-        .all(|part| matches!(part.data_type, arrow_schema::DataType::Dictionary(..)))
+    if keys.len() <= 1
+        || keys[0].iter().map(|part| part.len()).sum::<usize>() < PARALLEL_MIN_ITEMS
+        || keys
+            .iter()
+            .flatten()
+            .all(|part| matches!(part.data_type, arrow_schema::DataType::Dictionary(..)))
     {
         keys.iter().map(rank).collect()
     } else {

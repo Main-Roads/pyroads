@@ -103,14 +103,15 @@ def key_columns(kind: str, frames: Sequence[Any], names: Sequence[str], strict: 
     for name in names:
         if kind == "pandas":
             arrays = [_edge.encodable_or_none(_edge.pandas_arrow(frame[name])) for frame in frames]
-            kinds = [None if array is None else _text_kind(array.type, kind) for array in arrays]
         else:
             # Polars sorts categories by value (and 0.9.1 compared them as
             # text), unlike pandas, which uses the category order.
             arrays = [_polars_key(frame[name]) for frame in frames]
             arrays = [array if _edge.polars_encodable(array.dtype) else None for array in arrays]
-            kinds = [None if array is None else _text_kind(array.dtype, kind) for array in arrays]
-        mixed = len({k for k in kinds if k is not None}) > 1
+        mixed = False
+        if len(arrays) > 1:
+            kinds = {_text_kind(a.type if kind == "pandas" else a.dtype, kind) for a in arrays if a is not None}
+            mixed = len(kinds - {None}) > 1
         if mixed or any(array is None for array in arrays):
             codes = _sorted_codes(frames, name, strict)
             arrays, start = [], 0
@@ -153,6 +154,26 @@ def measure_columns(kind: str, frame: Any, names: Sequence[str]) -> List[Any]:
 
 def table(kind: str, columns: Sequence[Any]) -> Any:
     return _edge.pandas_table(columns) if kind == "pandas" else _edge.polars_table(columns)
+
+
+def segmentation_table(kind: str, data: Any, categories: Sequence[str], measures: Sequence[str]) -> Optional[Any]:
+    """Prepare one sortable frame, or leave unusual schemas to the pandas path."""
+    if not categories:
+        return None
+    if kind == "pandas":
+        columns = [data[name] for name in measures]
+        if not all(pd.api.types.is_numeric_dtype(column.dtype) for column in columns):
+            return None
+        values = [_edge.pandas_arrow(column) for column in columns]
+    else:
+        if not all(is_numeric(data, name) for name in measures):
+            return None
+        values = measure_columns(kind, data, measures)
+    try:
+        keys = key_columns(kind, [data], categories, strict=True)[0]
+    except TypeError:
+        return None
+    return table(kind, [*keys, *values])
 
 
 def gather(frame: Any, name: str, rows: np.ndarray) -> Any:

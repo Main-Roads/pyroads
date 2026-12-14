@@ -49,19 +49,13 @@ def split_rows_by_category_to_max_segment_length(
             f" If you do not have true distance columns then you should duplicate the slk columns with new names before calling this function.")
 
     kind = frames.kind_of(data)
-    keys = None
-    if categories and all(frames.is_numeric(data, name) for name in (*measure_slk, *measure_true)):
-        try:
-            keys = frames.key_columns(kind, [data], categories, strict=True)[0]
-        except TypeError:
-            keys = None
-    if keys is None or (kind == "pandas" and not data.index.is_unique):
+    table = frames.segmentation_table(kind, data, categories, [*measure_slk, *measure_true])
+    if table is None or (kind == "pandas" and not data.index.is_unique):
         return _split_by_pandas(data, measure_slk, measure_true, categories, max_segment_length, min_segment_length)
 
-    measures = frames.measure_columns(kind, data, [*measure_slk, *measure_true])
     segment_row, segment_id, counts, slk_from, slk_to, true_from, true_to, source = native.max_length_frame(
-        frames.table(kind, [*keys, *measures]),
-        len(keys),
+        table,
+        len(categories),
         float(max_segment_length),
         float(min_segment_length),
         _threads.resolve(n_jobs),
