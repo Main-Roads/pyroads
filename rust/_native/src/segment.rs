@@ -1,0 +1,558 @@
+//! Segmenter operations as single native calls on Arrow tables: checks, key
+//! encoding, event ordering and the sweep run per group in parallel, and the
+//! caller gets measures and row positions back.
+
+use numpy::PyArray1;
+use pyo3::prelude::*;
+
+use crate::arrow_io::{self, Column};
+use crate::checks::{self, Buckets};
+use crate::encode::{self, MissingRank, Ranks};
+use crate::{
+    CrossSectionEvents, CrossSectionRows, OverlayEvents, OverlayRows, PARALLEL_MIN_ITEMS,
+    collect_indexed, cross_sections_group, with_threads,
+};
+
+/// A failed check: `(part, measure, check, row)`. `measure` is 0 for the
+/// SLK pair, 1 for the true pair (both [`checks::linear_index_failure`]
+/// codes) and 2 for the ordered-and-disjoint check on the true pair, whose
+/// `row` is the first row of the failing group.
+pub(crate) type Failure = (u8, u8, u8, i64);
+
+pub(crate) fn value_error(error: impl std::fmt::Display) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(error.to_string())
+}
+
+/// Sorted codes for key columns that are split over several parts (frames).
+pub(crate) fn key_ranks(keys: &[Vec<&Column>]) -> Result<Vec<Ranks>, String> {
+    use rayon::prelude::*;
+    keys.par_iter()
+        .map(|parts| {
+            encode::sorted_codes(parts, true)?
+                .ok_or_else(|| "a key column holds text in one frame and numbers in another".into())
+        })
+        .collect()
+}
+
+/// One column's codes over every part, concatenated.
+fn joined(ranks: &Ranks) -> Vec<u32> {
+    ranks.parts.concat()
+}
+
+struct Measures<'a> {
+    slk_from: std::borrow::Cow<'a, [f64]>,
+    slk_to: std::borrow::Cow<'a, [f64]>,
+    true_from: std::borrow::Cow<'a, [f64]>,
+    true_to: std::borrow::Cow<'a, [f64]>,
+}
+
+impl<'a> Measures<'a> {
+    fn new(columns: &'a [Column]) -> Result<Self, String> {
+        Ok(Measures {
+            slk_from: encode::as_f64(&columns[0])?,
+            slk_to: encode::as_f64(&columns[1])?,
+            true_from: encode::as_f64(&columns[2])?,
+            true_to: encode::as_f64(&columns[3])?,
+        })
+    }
+
+    fn linear_failure(&self, part: u8, check_slk: bool) -> Option<Failure> {
+        if check_slk && let Some(check) = checks::linear_index_failure(&self.slk_from, &self.slk_to)
+        {
+            return Some((part, 0, check, -1));
+        }
+        checks::linear_index_failure(&self.true_from, &self.true_to)
+            .map(|check| (part, 1, check, -1))
+    }
+
+    fn ordered_failure(&self, part: u8, codes: &[u32], n_groups: usize) -> Option<Failure> {
+        let buckets = Buckets::new(codes, n_groups);
+        checks::ordered_disjoint_failure(&buckets, &self.true_from, &self.true_to)
+            .map(|(check, row)| (part, 2, check, row as i64))
+    }
+}
+
+fn parallel_groups(groups: usize, rows: usize) -> bool {
+    groups > 1 && rows >= PARALLEL_MIN_ITEMS
+}
+
+// ---------------------------------------------------------------------------
+// cross_sections
+
+struct CrossSectionOutput {
+    section: Vec<i64>,
+    true_from: Vec<f64>,
+    true_to: Vec<f64>,
+    slk_from: Vec<f64>,
+    slk_to: Vec<f64>,
+    overlap: Vec<f64>,
+    rows: Vec<i64>,
+}
+
+/// Sweep the rows of one group: two events per row, ordered by true measure,
+/// ends before starts, starts by ascending and ends by descending path, then
+/// by row. Sources are numbered by their start events; the returned rows
+/// hold row positions in `source`.
+fn cross_section_group(
+    rows: &[usize],
+    measures: &Measures,
+    ascending: &[u32],
+    descending: &[u32],
+) -> Result<(CrossSectionRows, i64), String> {
+    let m = rows.len();
+    let row = |event: usize| rows[event % m];
+    let mut order: Vec<usize> = (0..2 * m).collect();
+    let measure = |event: usize| {
+        if event < m {
+            measures.true_from[row(event)]
+        } else {
+            measures.true_to[row(event)]
+        }
+    };
+    // (is_start, path key): ends sort first, by descending path.
+    let tie = |event: usize| {
+        if event < m {
+            (1_u8, ascending[row(event)])
+        } else {
+            (0_u8, descending[row(event)])
+        }
+    };
+    order.sort_unstable_by(|&a, &b| {
+        measure(a)
+            .total_cmp(&measure(b))
+            .then(tie(a).cmp(&tie(b)))
+            .then(a.cmp(&b))
+    });
+    let mut source_of = vec![0_i64; m];
+    let mut source_rows = Vec::with_capacity(m);
+    for &event in &order {
+        if event < m {
+            source_of[event] = source_rows.len() as i64;
+            source_rows.push(row(event) as i64);
+        }
+    }
+    let slk = |event: usize| {
+        if event < m {
+            measures.slk_from[row(event)]
+        } else {
+            measures.slk_to[row(event)]
+        }
+    };
+    let measure_true: Vec<f64> = order.iter().map(|&event| measure(event)).collect();
+    let measure_slk: Vec<f64> = order.iter().map(|&event| slk(event)).collect();
+    let event_type: Vec<i64> = order.iter().map(|&event| (event >= m) as i64).collect();
+    let path: Vec<i64> = order
+        .iter()
+        .map(|&event| ascending[row(event)] as i64)
+        .collect();
+    let source: Vec<i64> = order.iter().map(|&event| source_of[event % m]).collect();
+    drop(order);
+    let events = CrossSectionEvents {
+        measure_true: &measure_true,
+        measure_slk: &measure_slk,
+        event_type: &event_type,
+        path: &path,
+        source: &source,
+    };
+    let mut out = CrossSectionRows::default();
+    let sections = cross_sections_group(&events, &mut out)?;
+    for value in out.source.iter_mut() {
+        *value = source_rows[*value as usize];
+    }
+    out.path = Vec::new();
+    Ok((out, sections))
+}
+
+fn run_cross_sections(
+    columns: &[Column],
+    n_group: usize,
+    n_cross: usize,
+) -> Result<Result<CrossSectionOutput, Failure>, String> {
+    let n_keys = n_group + n_cross;
+    let measures = Measures::new(&columns[n_keys..])?;
+    if let Some(failure) = measures.linear_failure(0, true) {
+        return Ok(Err(failure));
+    }
+    let keys: Vec<Vec<&Column>> = columns[..n_keys]
+        .iter()
+        .map(|column| vec![column])
+        .collect();
+    let ranks = key_ranks(&keys)?;
+    let codes: Vec<(&[u32], u32)> = ranks
+        .iter()
+        .map(|ranks| (ranks.parts[0].as_slice(), ranks.n))
+        .collect();
+    let (all, n_all) = encode::combine_ranks(&codes, MissingRank::Drop);
+    if let Some(failure) = measures.ordered_failure(0, &all, n_all as usize) {
+        return Ok(Err(failure));
+    }
+    drop(all);
+    let rows = measures.true_from.len();
+    let (groups, n_groups) = encode::combine_ranks(&codes[..n_group], MissingRank::Drop);
+    let (ascending, descending) = if n_cross == 0 {
+        (vec![0; rows], vec![0; rows])
+    } else {
+        (
+            encode::combine_ranks(&codes[n_group..], MissingRank::Last).0,
+            encode::combine_ranks(&codes[n_group..], MissingRank::LastDescending).0,
+        )
+    };
+    drop(ranks);
+    let buckets = Buckets::new(&groups, n_groups as usize);
+    drop(groups);
+    let results = collect_indexed(
+        buckets.len(),
+        parallel_groups(buckets.len(), rows),
+        |group| cross_section_group(buckets.group(group), &measures, &ascending, &descending),
+    );
+    let mut parts = Vec::with_capacity(results.len());
+    for result in results {
+        parts.push(result?);
+    }
+    let total: usize = parts.iter().map(|(rows, _)| rows.section.len()).sum();
+    let mut output = CrossSectionOutput {
+        section: Vec::with_capacity(total),
+        true_from: Vec::with_capacity(total),
+        true_to: Vec::with_capacity(total),
+        slk_from: Vec::with_capacity(total),
+        slk_to: Vec::with_capacity(total),
+        overlap: Vec::with_capacity(total),
+        rows: Vec::with_capacity(total),
+    };
+    let mut section_offset = 0;
+    for (rows, sections) in parts {
+        output.section.extend(
+            rows.section
+                .into_iter()
+                .map(|section| section + section_offset),
+        );
+        output.true_from.extend(rows.true_from);
+        output.true_to.extend(rows.true_to);
+        output.slk_from.extend(rows.slk_from);
+        output.slk_to.extend(rows.slk_to);
+        output.overlap.extend(rows.overlap);
+        output.rows.extend(rows.source);
+        section_offset += sections;
+    }
+    Ok(Ok(output))
+}
+
+type CrossSectionsResult = (
+    Option<Failure>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+);
+
+/// `cross_sections` in one call. `table` holds the group keys, the
+/// cross-section keys, then SLK from/to and true from/to. Returns the first
+/// failed check, or `None` and the result columns
+/// `(section, true_from, true_to, slk_from, slk_to, overlap, row)`, where
+/// `row` is the input row each output row describes.
+#[pyfunction]
+#[pyo3(signature = (table, n_group, n_cross, n_threads = 0))]
+pub(crate) fn cross_sections_frame<'py>(
+    py: Python<'py>,
+    table: &Bound<'py, PyAny>,
+    n_group: usize,
+    n_cross: usize,
+    n_threads: usize,
+) -> PyResult<CrossSectionsResult> {
+    let columns = arrow_io::import_table(table)?;
+    if columns.len() != n_group + n_cross + 4 {
+        return Err(value_error(
+            "the table must hold the keys, then SLK and true from/to",
+        ));
+    }
+    let outcome = py
+        .detach(|| {
+            with_threads(n_threads, || run_cross_sections(&columns, n_group, n_cross))
+                .and_then(|result| result)
+        })
+        .map_err(value_error)?;
+    let (failure, output) = match outcome {
+        Ok(output) => (None, output),
+        Err(failure) => (
+            Some(failure),
+            CrossSectionOutput {
+                section: Vec::new(),
+                true_from: Vec::new(),
+                true_to: Vec::new(),
+                slk_from: Vec::new(),
+                slk_to: Vec::new(),
+                overlap: Vec::new(),
+                rows: Vec::new(),
+            },
+        ),
+    };
+    Ok((
+        failure,
+        PyArray1::from_vec(py, output.section).unbind(),
+        PyArray1::from_vec(py, output.true_from).unbind(),
+        PyArray1::from_vec(py, output.true_to).unbind(),
+        PyArray1::from_vec(py, output.slk_from).unbind(),
+        PyArray1::from_vec(py, output.slk_to).unbind(),
+        PyArray1::from_vec(py, output.overlap).unbind(),
+        PyArray1::from_vec(py, output.rows).unbind(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// split_rows_by_segmentation
+
+/// Sweep the rows of both segmentations in one group. `rows` are positions in
+/// the two tables stacked (the first `n_first` belong to the first). Events
+/// are ordered by true measure, then row position, then type; at the same
+/// position the first segmentation's start comes first and its end last.
+fn overlay_group(rows: &[usize], n_first: usize, measures: [&Measures; 2]) -> OverlayRows {
+    let m = rows.len();
+    let locate = |event: usize| {
+        let row = rows[event % m];
+        if row < n_first {
+            (0_usize, row)
+        } else {
+            (1, row - n_first)
+        }
+    };
+    let measure = |event: usize| {
+        let (part, position) = locate(event);
+        if event < m {
+            measures[part].true_from[position]
+        } else {
+            measures[part].true_to[position]
+        }
+    };
+    let tie = |event: usize| {
+        let (part, position) = locate(event);
+        let is_end = (event >= m) as usize;
+        let part_key = if is_end == 0 { part } else { 1 - part };
+        (position * 2 + is_end) * 2 + part_key
+    };
+    let mut order: Vec<usize> = (0..2 * m).collect();
+    order.sort_unstable_by(|&a, &b| measure(a).total_cmp(&measure(b)).then(tie(a).cmp(&tie(b))));
+    let mut measure_true = Vec::with_capacity(2 * m);
+    let mut measure_slk = Vec::with_capacity(2 * m);
+    let mut event_type = Vec::with_capacity(2 * m);
+    let mut df_num = Vec::with_capacity(2 * m);
+    let mut position_of = Vec::with_capacity(2 * m);
+    for &event in &order {
+        let (part, position) = locate(event);
+        let is_end = event >= m;
+        measure_true.push(measure(event));
+        measure_slk.push(if is_end {
+            measures[part].slk_to[position]
+        } else {
+            measures[part].slk_from[position]
+        });
+        event_type.push(is_end as i64);
+        df_num.push(part as i64);
+        position_of.push(position as i64);
+    }
+    drop(order);
+    OverlayEvents {
+        measure_true: &measure_true,
+        measure_slk: &measure_slk,
+        event_type: &event_type,
+        df_num: &df_num,
+        original_index: &position_of,
+    }
+    .sweep(0, 2 * m)
+}
+
+struct OverlayOutput {
+    rows: OverlayRows,
+    /// For each output row, a stacked row position holding its key values.
+    key_row: Vec<i64>,
+}
+
+fn run_overlay(
+    first: &[Column],
+    second: &[Column],
+    n_keys: usize,
+    relax_slk_checks: bool,
+) -> Result<Result<OverlayOutput, Failure>, String> {
+    let measures = [
+        Measures::new(&first[n_keys..])?,
+        Measures::new(&second[n_keys..])?,
+    ];
+    let keys: Vec<Vec<&Column>> = (0..n_keys)
+        .map(|key| vec![&first[key], &second[key]])
+        .collect();
+    let ranks = key_ranks(&keys)?;
+    let n_first = measures[0].true_from.len();
+    let stacked: Vec<Vec<u32>> = ranks.iter().map(joined).collect();
+    let codes: Vec<(&[u32], u32)> = stacked
+        .iter()
+        .zip(&ranks)
+        .map(|(codes, ranks)| (codes.as_slice(), ranks.n))
+        .collect();
+    let (groups, n_groups) = encode::combine_ranks(&codes, MissingRank::Drop);
+    drop(stacked);
+    drop(ranks);
+    for (part, measures) in measures.iter().enumerate() {
+        let part_codes = if part == 0 {
+            &groups[..n_first]
+        } else {
+            &groups[n_first..]
+        };
+        if let Some(failure) = measures.linear_failure(part as u8, part == 0 || !relax_slk_checks) {
+            return Ok(Err(failure));
+        }
+        if let Some(failure) = measures.ordered_failure(part as u8, part_codes, n_groups as usize) {
+            return Ok(Err(failure));
+        }
+    }
+    let buckets = Buckets::new(&groups, n_groups as usize);
+    drop(groups);
+    let results = collect_indexed(
+        buckets.len(),
+        parallel_groups(buckets.len(), buckets.rows.len()),
+        |group| {
+            let rows = buckets.group(group);
+            let out = overlay_group(rows, n_first, [&measures[0], &measures[1]]);
+            (out, rows.first().copied().unwrap_or(0) as i64)
+        },
+    );
+    let total: usize = results.iter().map(|(rows, _)| rows.true_from.len()).sum();
+    let mut output = OverlayOutput {
+        rows: OverlayRows {
+            true_from: Vec::with_capacity(total),
+            true_to: Vec::with_capacity(total),
+            slk_from: Vec::with_capacity(total),
+            slk_to: Vec::with_capacity(total),
+            original_index: Vec::with_capacity(total),
+            additional_index: Vec::with_capacity(total),
+        },
+        key_row: Vec::with_capacity(total),
+    };
+    for (rows, key_row) in results {
+        output
+            .key_row
+            .extend(std::iter::repeat_n(key_row, rows.true_from.len()));
+        output.rows.append(rows);
+    }
+    Ok(Ok(output))
+}
+
+type OverlayResult = (
+    Option<Failure>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+);
+
+/// `split_rows_by_segmentation` in one call. Each table holds the keys, then
+/// SLK from/to and true from/to. Returns the first failed check (part 0 or
+/// 1), or `None` and `(true_from, true_to, slk_from, slk_to, original,
+/// additional, key_row)`: row positions in each table (-1 for none), and a
+/// stacked row position (first table, then second) with the row's keys.
+#[pyfunction]
+#[pyo3(signature = (first, second, n_keys, relax_slk_checks, n_threads = 0))]
+pub(crate) fn overlay_frames<'py>(
+    py: Python<'py>,
+    first: &Bound<'py, PyAny>,
+    second: &Bound<'py, PyAny>,
+    n_keys: usize,
+    relax_slk_checks: bool,
+    n_threads: usize,
+) -> PyResult<OverlayResult> {
+    let first = arrow_io::import_table(first)?;
+    let second = arrow_io::import_table(second)?;
+    if first.len() != n_keys + 4 || second.len() != n_keys + 4 {
+        return Err(value_error(
+            "each table must hold the keys, then SLK and true from/to",
+        ));
+    }
+    let outcome = py
+        .detach(|| {
+            with_threads(n_threads, || {
+                run_overlay(&first, &second, n_keys, relax_slk_checks)
+            })
+            .and_then(|result| result)
+        })
+        .map_err(value_error)?;
+    let (failure, output) = match outcome {
+        Ok(output) => (None, output),
+        Err(failure) => (
+            Some(failure),
+            OverlayOutput {
+                rows: OverlayRows::default(),
+                key_row: Vec::new(),
+            },
+        ),
+    };
+    let rows = output.rows;
+    Ok((
+        failure,
+        PyArray1::from_vec(py, rows.true_from).unbind(),
+        PyArray1::from_vec(py, rows.true_to).unbind(),
+        PyArray1::from_vec(py, rows.slk_from).unbind(),
+        PyArray1::from_vec(py, rows.slk_to).unbind(),
+        PyArray1::from_vec(py, rows.original_index).unbind(),
+        PyArray1::from_vec(py, rows.additional_index).unbind(),
+        PyArray1::from_vec(py, output.key_row).unbind(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// checks
+
+/// The public segmentation checks. `table` holds `n_keys` key columns, then
+/// a from and a to column. `mode` 0 gives the `check_linear_index` failure
+/// as `(code, -1)`; 1 the first `check_linear_index_is_ordered_and_disjoint`
+/// failure as `(check, first row of the group)`; 2 the first row that starts
+/// before the previous row of its group ends (or before 0) as `(0, row)`.
+#[pyfunction]
+#[pyo3(signature = (table, n_keys, mode, n_threads = 0))]
+pub(crate) fn check_measure<'py>(
+    py: Python<'py>,
+    table: &Bound<'py, PyAny>,
+    n_keys: usize,
+    mode: u8,
+    n_threads: usize,
+) -> PyResult<Option<(u8, i64)>> {
+    let columns = arrow_io::import_table(table)?;
+    if columns.len() != n_keys + 2 {
+        return Err(value_error(
+            "the table must hold the keys, then from and to",
+        ));
+    }
+    let run = || -> Result<Option<(u8, i64)>, String> {
+        let from = encode::as_f64(&columns[n_keys])?;
+        let to = encode::as_f64(&columns[n_keys + 1])?;
+        if mode == 0 {
+            return Ok(checks::linear_index_failure(&from, &to).map(|code| (code, -1)));
+        }
+        let keys: Vec<Vec<&Column>> = columns[..n_keys]
+            .iter()
+            .map(|column| vec![column])
+            .collect();
+        let ranks = key_ranks(&keys)?;
+        let codes: Vec<(&[u32], u32)> = ranks
+            .iter()
+            .map(|ranks| (ranks.parts[0].as_slice(), ranks.n))
+            .collect();
+        let (groups, n_groups) = if codes.is_empty() {
+            (vec![0; from.len()], 1)
+        } else {
+            encode::combine_ranks(&codes, MissingRank::Drop)
+        };
+        let buckets = Buckets::new(&groups, n_groups as usize);
+        let failure = if mode == 1 {
+            checks::ordered_disjoint_failure(&buckets, &from, &to)
+        } else {
+            checks::overlapping_row(&buckets, &from, &to).map(|row| (0, row))
+        };
+        Ok(failure.map(|(check, row)| (check, row as i64)))
+    };
+    py.detach(|| with_threads(n_threads, run).and_then(|result| result))
+        .map_err(value_error)
+}
