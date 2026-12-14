@@ -6,6 +6,8 @@ from .stretch import stretch
 from .as_metres import as_metres
 from . import _validity
 from ._rows import rows_with_two_values
+from pyroads._backend import native
+from pyroads.segmenter._util import _native_frames as frames
 
 def get_segments(
 	data: Any, 
@@ -111,14 +113,11 @@ def get_segments(
 		lengths = as_metres(new_data[ends[0]]) - as_metres(new_data[starts[0]])
 		segment_size = int(np.gcd.reduce(lengths))
 		if summarise is True or _reducible(data, summarise):
-			cells = _first_and_last_cells(
+			result = _run_summary(
 				data, id_vars, split_at, start, end, start_true, end_true, segment_size, summarise, _validity_columns
 			)
-			if cells is not None:
-				cell_data, cell_SLKs, cell_ids, cell_split_at, reduced = cells
-				return _summarised(
-					cell_data, cell_SLKs, cell_ids, cell_split_at, summarise, segment_size, _validity_columns, reduced
-				)
+			if result is not None:
+				return result
 		new_data = stretch(data, start=start, end=end, start_true=start_true, end_true=end_true, segment_size = segment_size, as_km=False)
 		if bool(start):
 			SLK = 'SLK'
@@ -225,22 +224,15 @@ def _summarised(
 	summarise: Any,
 	segment_size: Any,
 	_validity_columns: Optional[Dict[str, str]],
-	reduced: Optional[Dict[str, np.ndarray]] = None,
 ) -> Any:
-	"""Summarise rows labelled with `segment_id` (one per stretched cell) into segments.
-
-	`reduced` holds summary columns already computed per segment id (and
-	mask columns); then only the measures are aggregated here.
-	"""
+	"""Summarise rows labelled with `segment_id` (one per stretched cell) into segments."""
 	#Summarise the data by `segment_id`
 	#By default, summarise the SLK into min and max columns, representing Start and End SLK respectively
 	if bool(summarise):
-		# Python's min and max, as always; with `reduced`, every group is two
-		# rows of floats, which pandas' own min and max give identically.
-		agg_dict = {SLK: ["min", "max"] if reduced is not None else [min, max] for SLK in SLKs}
+		agg_dict = {SLK: [min, max] for SLK in SLKs}
 		summary = None
 		# If an aggregation dictionary is provided to `summarise`, add the methods to the SLK method detailed in the previous step
-		if isinstance(summarise, dict) and reduced is None:
+		if isinstance(summarise, dict):
 			if _validity_columns:
 				# Polars input: also count the valid operands of each group.
 				summary = _validity.Summary(summarise, _validity_columns)
@@ -259,10 +251,6 @@ def _summarised(
 		new_data.columns = ["_".join(x) for x in new_data.columns]
 		for target, invalid in masks.items():
 			new_data[_validity.mask_column(target)] = invalid
-		if reduced is not None:
-			segment = new_data.index.get_level_values('segment_id').to_numpy()
-			for name, values in reduced.items():
-				new_data[name] = values[segment]
 		new_data = new_data.rename(columns={'SLK_min': 'START_SLK', 'SLK_max': 'END_SLK', 'true_SLK_min': 'START_TRUE', 'true_SLK_max': 'END_TRUE'})  # pyright: ignore[reportCallIssue]
 		start_cols = [col for col in ['START_SLK', 'START_TRUE'] if col in new_data.columns]
 		end_cols = [col for col in ['END_SLK', 'END_TRUE'] if col in new_data.columns]
@@ -332,6 +320,103 @@ def _reducible(data: Any, summarise: Any) -> bool:
 	return True
 
 
+def _polars_runs(arguments: Dict[str, Any]) -> Any:
+	"""Single-measure built-in summaries can use Arrow keys and gather directly."""
+	import polars as pl
+
+	left = arguments["data"] if "data" in arguments else arguments["left"]
+	right = arguments.get("right")
+	start, end = arguments["start"], arguments["end"]
+	ids = arguments["id_vars"]
+	ids = [ids] if isinstance(ids, str) else list(ids or [])
+	summary = arguments["summarise"]
+	if (not ids or not start or not end or arguments.get("SLK") or arguments.get("true_SLK")
+		or any(arguments.get(key) is not None for key in ("start_true", "end_true", "start_true_left",
+			"start_true_right", "end_true_left", "end_true_right", "left_id_vars", "right_id_vars"))
+		or not (summary is True or isinstance(summary, dict) and summary)):
+		return None
+	specifications = summary if isinstance(summary, dict) else {}
+	outputs = list(specifications)
+	split = arguments["split_at"]
+	if right is not None and split != "left":
+		return None
+	if split is True or split == "left" and right is not None:
+		split = [name for name in left.columns if name not in [*ids, start, end, *outputs]]
+	elif isinstance(split, str):
+		split = [split]
+	elif not split:
+		split = []
+	if not isinstance(split, list) or set(split) & set(ids + outputs) or set(outputs) & set(ids + [start, end]):
+		return None
+	for frame in [left] if right is None else [left, right]:
+		if not isinstance(frame, pl.DataFrame) or not frame.height or any(
+			name in _HELPER_COLUMNS or "lag" in name or "lead" in name for name in frame.columns
+		):
+			return None
+		if any(name not in frame.columns for name in [*ids, start, end]):
+			return None
+		if any(frame[name].dtype != pl.Float64 or not frame[name].is_finite().all() or frame[name].null_count()
+			for name in [start, end]):
+			return None
+	if any(name not in left.columns or left[name].dtype not in (pl.String, pl.Int64, pl.Float64) for name in ids + split):
+		return None
+	values = left if right is None else right
+	for name in outputs:
+		spec = specifications[name]
+		specs = spec if isinstance(spec, list) else [spec]
+		if (name not in values.columns or values[name].dtype not in (pl.Int64, pl.Float64)
+			or right is not None and name in left.columns or not specs
+			or any(not isinstance(spec, str) or spec not in _REDUCERS for spec in specs)
+			or len(set(specs)) != len(specs)):
+			return None
+
+	def metres(frame):
+		return as_metres(frame[start].to_numpy()), as_metres(frame[end].to_numpy())
+
+	begin, finish = metres(left)
+	lengths = finish - begin
+	step = int(np.gcd.reduce(lengths))
+	if step <= 0:
+		return None
+	validity = {name: name for name in outputs}
+	if right is None:
+		cells = left.select(ids + split).with_columns(pl.Series("SLK", begin))
+		return _runs(cells, lengths // step, np.arange(len(left)), left, ["SLK"], ids, split, step, summary, validity)
+
+	if any(left[name].dtype != right[name].dtype for name in ids):
+		return None
+	r_start, r_end = metres(right)
+	step = int(np.gcd(step, np.gcd.reduce(r_end - r_start)))
+	columns = frames.key_columns("polars", [left, right], ids, strict=True)
+	a, b, offset, counts, overlap = native.interval_pieces(
+		frames.table("polars", [*columns[0], pl.Series(begin), pl.Series(finish)]),
+		frames.table("polars", [*columns[1], pl.Series(r_start), pl.Series(r_end)]),
+		len(ids), step, False, None, None,
+	)
+	if overlap or not len(a):
+		return None
+	# Splitting on left attributes alone keeps the first right match per cell.
+	keep = np.r_[True, (a[1:] != a[:-1]) | (offset[1:] != offset[:-1])]
+	a, b, offset, counts = a[keep], b[keep], offset[keep], counts[keep]
+	pieces = left.select(pl.col(ids + split).gather(a)).with_columns(pl.Series("SLK", begin[a] + offset * step))
+	if outputs:
+		import pyarrow as pa
+		indices = pl.Series(pa.array(b, mask=b < 0))
+		pieces = pieces.with_columns(right[name].gather(indices) for name in outputs)
+	ranges = arguments["use_ranges"]
+	if ranges:
+		pieces = pieces.with_columns(pl.Series("org_START_SLK", begin[a] / 1000), pl.Series("org_END_SLK", finish[a] / 1000))
+		ids = [*ids, "org_START_SLK", "org_END_SLK"]
+	result = _runs(pieces, counts, np.arange(len(a)), pieces, ["SLK"], ids, split, step, summary, validity)
+	if result is not None and ranges:
+		result = result.drop(["START_SLK", "END_SLK"]).rename({"org_START_SLK": "START_SLK", "org_END_SLK": "END_SLK"})
+		names = list(result.columns)
+		for name in ["START_SLK", "END_SLK"]:
+			names.insert(len(ids), names.pop(names.index(name)))
+		result = result.select(names)
+	return result
+
+
 def _reductions(
 	frame: Any,
 	rows: np.ndarray,
@@ -377,8 +462,6 @@ def _reductions(
 def _built_in_reductions(
 	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, offsets: np.ndarray, requested: set[str]
 ) -> Dict[str, np.ndarray]:
-	from pyroads._backend import native
-
 	results: Dict[str, np.ndarray] = {}
 	if requested & {"count", "mean"}:
 		results["count"] = np.add.reduceat(np.where(np.isnan(values), 0, cells), heads)
@@ -441,7 +524,7 @@ def _called(
 	return values, (missing if polars else None)
 
 
-def _first_and_last_cells(
+def _run_summary(
 	data: Any,
 	id_vars: Union[str, list],
 	split_at: Union[str, list, bool],
@@ -452,7 +535,7 @@ def _first_and_last_cells(
 	segment_size: int,
 	summarise: Any,
 	validity: Optional[Dict[str, str]],
-) -> Optional[tuple[Any, List[str], List[str], List[str], Optional[Dict[str, np.ndarray]]]]:
+) -> Optional[pd.DataFrame]:
 	"""The first and last stretched cell of each segment, without stretching.
 
 	`stretch` repeats every row once per `segment_size` metres, and the
@@ -510,46 +593,52 @@ def _runs(
 	segment_size: int,
 	summarise: Any,
 	validity: Optional[Dict[str, str]],
-) -> Optional[tuple[Any, List[str], List[str], List[str], Optional[Dict[str, np.ndarray]]]]:
+) -> Any:
 	"""Segments of runs of cells, given each run's first cell and its number of cells.
 
 	`cells` holds the keys, split values and first cell of each run (one per
 	row of `rows` in `frame`); a segment continues while runs with the same
-	group key touch. Returns two cells (first and last) per segment and the
-	summaries computed per segment, or None when runs overlap within their
+	group key touch. Returns the summaries or None when runs overlap within their
 	`id_vars` (their cells would interleave in the sort).
 	"""
-	summarised = list(summarise) if isinstance(summarise, dict) else []
-	cells = cells.assign(__count=count, __row=rows)
-	cells = cells.sort_values(id_vars + SLKs + split_at, na_position="first")
-	count = cells.pop("__count").to_numpy()
-	order = cells.pop("__row").to_numpy()
-
-	first = cells[SLKs[0]].to_numpy()
-	id_group = cells.groupby(id_vars, sort=False).ngroup().to_numpy()
-	same_ids = np.zeros(len(cells), dtype=bool)
-	same_ids[1:] = id_group[1:] == id_group[:-1]
-	# Overlapping rows interleave their cells in the sort: stretch them instead.
-	if np.any(same_ids[1:] & (first[1:] < first[:-1] + count[:-1] * segment_size)):
-		return None
-	keys = split_at + id_vars
+	kind = frames.kind_of(cells)
+	keys = frames.key_columns(kind, [cells], id_vars + split_at, strict=True)[0]
 	if len(SLKs) > 1:
-		cells["slk_diff"] = cells["true_SLK"] - cells["SLK"]
-		keys = keys + ["slk_diff"]
-	groupkey = _groups(cells, keys)[0].ngroup().to_numpy()
-	last = first + (count - 1) * segment_size
-	starts_segment = np.ones(len(cells), dtype=bool)
-	starts_segment[1:] = (groupkey[1:] != groupkey[:-1]) | (last[:-1] != first[1:] - segment_size)
-	segment = np.cumsum(starts_segment) - 1
-	cells = cells.drop(columns=["slk_diff"], errors="ignore")
-
-	heads = np.flatnonzero(starts_segment)
-	tails = np.r_[heads[1:], len(cells)] - 1
-	both = np.ravel(np.column_stack([heads, heads]))
-	result = cells.iloc[both].reset_index(drop=True)
-	for name in SLKs:
-		values = cells[name].to_numpy()
-		result[name] = np.ravel(np.column_stack([values[heads], values[tails] + (count[tails] - 1) * segment_size]))
-	result.insert(0, "segment_id", np.repeat(segment[heads], 2))
-	reduced = _reductions(frame, order, count, heads, summarise, validity) if summarised else None
-	return result, SLKs, id_vars, split_at, reduced
+		difference = cells["true_SLK"] - cells["SLK"]
+		if kind == "pandas":
+			import pyarrow as pa
+			difference = pa.array(difference)
+		keys.append(difference)
+	count = np.ascontiguousarray(count, dtype=np.int64)
+	bounds = native.segment_runs(frames.table(kind, keys), len(id_vars),
+		np.ascontiguousarray(cells[SLKs[0]].to_numpy(), dtype=np.float64), count, segment_size)
+	if bounds is None or not len(bounds[0]):
+		return None
+	order, heads = bounds
+	first = order[heads]
+	last = order[np.r_[heads[1:], len(order)] - 1]
+	measures = {}
+	for prefix, indices in (("START", first), ("END", last)):
+		for name in reversed(SLKs):
+			values = cells[name].to_numpy()[indices]
+			if prefix == "END":
+				values = values + count[last] * segment_size
+			measures[prefix + ("_TRUE" if name == "true_SLK" else "_SLK")] = values / 1000
+	reduced = _reductions(frame, rows[order], count[order], heads, summarise, validity) if isinstance(summarise, dict) else {}
+	if kind == "polars":
+		import polars as pl
+		columns = {name: cells[name].gather(first) for name in id_vars}
+		columns.update(measures)
+		columns.update({name: cells[name].gather(first) for name in split_at})
+		return _validity.polars_result(pl.DataFrame({**columns, **reduced}))
+	result = cells[id_vars + split_at].take(first).reset_index(drop=True)
+	for name in split_at:
+		if result[name].dtype == object:
+			result[name] = result[name].where(result[name].notna(), np.nan)
+	for index, (name, values) in enumerate(measures.items(), len(id_vars)):
+		result.insert(index, name, values)
+	for name, values in reduced.items():
+		result[name] = values
+	if len(SLKs) > 1:
+		result = result.sort_values(id_vars + list(measures), ignore_index=True)
+	return result

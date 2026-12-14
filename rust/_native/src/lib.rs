@@ -2405,6 +2405,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<homogeneous::HomogeneousRows>()?;
     m.add_function(wrap_pyfunction!(reshape::make_segments_frame, m)?)?;
     m.add_function(wrap_pyfunction!(reshape::stretch_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(reshape::segment_runs, m)?)?;
     m.add_function(wrap_pyfunction!(reshape::repeated_reductions, m)?)?;
     m.add_function(wrap_pyfunction!(reshape::interval_pieces, m)?)?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;

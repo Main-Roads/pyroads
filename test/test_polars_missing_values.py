@@ -99,6 +99,23 @@ def test_interval_merge_summary_without_matches_is_null():
     assert result["v_max"].to_list() == [5.0, None, None]
 
 
+def test_native_run_summaries_sort_keys_and_preserve_split_values(monkeypatch):
+    def no_pandas(*args):
+        raise AssertionError("converted the frame to pandas")
+
+    monkeypatch.setattr(reshape, "_to_pandas", no_pandas)
+    data = pl.DataFrame({
+        "road": ["B", "A", "A"], "s": [0.0, 1.0, 0.0], "e": [1.0, 2.0, 1.0],
+        "surf": ["R", None, None], "v": [4.0, 3.0, 1.0],
+    })
+    result = reshape.get_segments(data, id_vars="road", start="s", end="e", split_at=True, summarise={"v": "mean"})
+    assert result.rows() == [("A", 0.0, 2.0, None, 2.0), ("B", 0.0, 1.0, "R", 4.0)]
+    left = data.drop("v")
+    right = data.drop("surf")
+    joined = reshape.interval_merge(left, right, id_vars=["road"], start="s", end="e", summarise={"v": "max"})
+    assert joined["v_max"].to_list() == [1.0, 3.0, 4.0]
+
+
 def test_summary_callback_returning_none_is_null():
     data = pl.DataFrame({"road": ["A", "B", "C"], "s": [0.0] * 3, "e": [1.0] * 3, "v": [1.0, 4.0, float("nan")]})
 

@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from .get_segments import _HELPER_COLUMNS, _reducible, _runs, _summarised, get_segments
+from .get_segments import _HELPER_COLUMNS, _reducible, _runs, get_segments
 from .stretch import stretch
 from .as_metres import as_metres
 from ._rows import rows_with_two_values
@@ -65,9 +65,9 @@ def interval_merge(
 	ends_right = [end for end in [end_right, end_true_right] if end is not None]
 	slk_interval_cols = starts_left + starts_right + ends_left + ends_right
 	
-	# Create copies as to not change the original data
-	left_copy = left.copy()
-	right_copy = right.copy()
+	# Project before copying wide inputs.
+	left_copy = left.copy(deep=False)
+	right_copy = right.copy(deep=False)
 	#drop segment id columns if in datasets
 	if 'segment_id' in left.columns:
 		left_copy = left_copy.drop('segment_id', axis=1)
@@ -90,7 +90,7 @@ def interval_merge(
 	id_len = min(len(left_id_vars), len(right_id_vars))  # max number of mutual IDs
 	### Rename the right ID Vars to be congruent with the left
 	id_dict = dict(zip(right_id_vars[0:id_len], left_id_vars[0:id_len]))
-	right_copy = right_copy.rename(columns=id_dict)
+	right_copy.columns = [id_dict.get(name, name) for name in right_copy.columns]
 	id_vars = left_id_vars[0:id_len]
 	## List of columns that will be grouped on
 	if isinstance(split_at, list):
@@ -281,11 +281,7 @@ def _summary_without_stretching(
 	cells = cells[np.asarray(keep)]
 	if isinstance(summarise, dict) and not _reducible(pieces, summarise):
 		return None
-	runs = _runs(
+	return _runs(
 		pieces[segment_ids + SLKs + split_at], cells, np.arange(len(pieces)), pieces, SLKs, segment_ids, split_at,
 		step, summarise, validity,
 	)
-	if runs is None:
-		return None
-	result, SLKs, segment_ids, split_at, reduced = runs
-	return _summarised(result, SLKs, segment_ids, split_at, summarise, step, validity, reduced)

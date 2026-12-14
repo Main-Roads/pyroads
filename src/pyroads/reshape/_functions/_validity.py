@@ -104,8 +104,21 @@ def mask_column(target: str) -> str:
     return _MASK_PREFIX + target
 
 
-def mask_targets(frame: pd.DataFrame) -> Dict[str, str]:
+def mask_targets(frame: Any) -> Dict[str, str]:
     return {column: column[len(_MASK_PREFIX):] for column in frame.columns if str(column).startswith(_MASK_PREFIX)}
+
+
+def polars_result(frame: Any) -> Any:
+    """Apply native summary masks without converting the source or result to pandas."""
+    import polars as pl
+
+    targets = mask_targets(frame)
+    if not targets:
+        return frame
+    return frame.with_columns(
+        pl.when(pl.col(mask)).then(None).otherwise(pl.col(target)).alias(target)
+        for mask, target in targets.items()
+    ).drop(list(targets))
 
 
 def finish(result: pd.DataFrame, inputs: List[Any], rename: Optional[Callable[[str], str]] = None) -> Any:
