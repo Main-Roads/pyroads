@@ -396,13 +396,10 @@ def _polars_runs(arguments: Dict[str, Any]) -> Any:
 	a, b, offset, counts, overlap = native.interval_pieces(
 		frames.table("polars", [*columns[0], pl.Series(begin), pl.Series(finish)]),
 		frames.table("polars", [*columns[1], pl.Series(r_start), pl.Series(r_end)]),
-		len(ids), step, False, None, None, n_threads,
+		len(ids), step, False, None, None, n_threads, first_only=True,
 	)
 	if overlap or not len(a):
 		return None
-	# Splitting on left attributes alone keeps the first right match per cell.
-	keep = np.r_[True, (a[1:] != a[:-1]) | (offset[1:] != offset[:-1])]
-	a, b, offset, counts = a[keep], b[keep], offset[keep], counts[keep]
 	pieces = left.select(pl.col(ids + split).gather(a)).with_columns(pl.Series("SLK", begin[a] + offset * step))
 	if outputs:
 		import pyarrow as pa

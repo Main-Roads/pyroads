@@ -257,8 +257,10 @@ def _summary_without_stretching(
 		return frames.table("pandas", [*frame_keys, *map(pa.array, columns)])
 
 	left_rows, right_rows = rows_with_two_values(left), rows_with_two_values(right)
+	first_only = not use_ranges or not set(split_at).intersection(right_part)
 	left_row, right_row, first_cell, cells, overlap = native.interval_pieces(
-		table("left", keys[0]), table("right", keys[1]), len(id_vars), step, len(starts) > 1, left_rows, right_rows, n_threads
+		table("left", keys[0]), table("right", keys[1]), len(id_vars), step, len(starts) > 1, left_rows, right_rows,
+		n_threads, first_only=first_only,
 	)
 	if overlap:
 		return None
@@ -277,13 +279,10 @@ def _summary_without_stretching(
 		axis=1,
 	)
 	SLKs = [_CELL_NAMES[name] for name in ('START_TRUE', 'START_SLK') if name in starts]
-	if use_ranges:
+	if not first_only:
 		keep = ~pieces.duplicated(subset=segment_ids + SLKs + split_at)
-	else:
-		# A left join keeps only the first right row of each cell here.
-		keep = ~pd.DataFrame({"row": left_row, "cell": first_cell}).duplicated().to_numpy()
-	pieces = pieces[np.asarray(keep)].reset_index(drop=True)
-	cells = cells[np.asarray(keep)]
+		pieces = pieces[np.asarray(keep)].reset_index(drop=True)
+		cells = cells[np.asarray(keep)]
 	if isinstance(summarise, dict) and not _reducible(pieces, summarise):
 		return None
 	return _runs(

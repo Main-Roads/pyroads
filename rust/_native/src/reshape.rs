@@ -507,8 +507,9 @@ struct Pieces {
 
 /// Pieces of each left row where the set of right rows sharing its grid cells
 /// is constant: one entry per matching right row (in right row order), or
-/// one with right row -1 where none matches.
-fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
+/// one with right row -1 where none matches. With no right split keys only
+/// the first matching row can survive the grid's deduplication.
+fn interval_pieces_run(left: &Side, right: &Side, step: i64, first_only: bool) -> (Pieces, bool) {
     // Overlapping left rows interleave in the grid sort. Reject them before
     // allocating the right-hand index or constructing any pieces.
     let mut order: Vec<usize> = (0..left.rows.len()).collect();
@@ -567,6 +568,10 @@ fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
         }
         let mut emit = |from: i64, to: i64, row: i64| {
             if from < to {
+                if first_only && out.right.last() == Some(&row) {
+                    *out.cells.last_mut().unwrap() += to - from;
+                    return;
+                }
                 out.left.push(left.rows[index] as i64);
                 out.right.push(row);
                 out.first_cell.push(from);
@@ -591,11 +596,14 @@ fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
             let mut active = std::collections::BTreeSet::<usize>::new();
             for (at, entering, row) in events {
                 if cursor < at {
-                    if active.is_empty() {
+                    if first_only {
+                        emit(cursor, at, active.first().map_or(-1, |&row| row as i64));
+                    } else if active.is_empty() {
                         emit(cursor, at, -1);
-                    }
-                    for &row in &active {
-                        emit(cursor, at, row as i64);
+                    } else {
+                        for &row in &active {
+                            emit(cursor, at, row as i64);
+                        }
                     }
                     cursor = at;
                 }
@@ -633,12 +641,29 @@ fn interval_events_keep_right_row_precedence_and_gaps() {
     };
     let left = side(vec![0], vec![8]);
     let right = side(vec![3, 1, 5], vec![2, 4, 1]);
-    let (pieces, overlap) = interval_pieces_run(&left, &right, 1);
+    let (pieces, overlap) = interval_pieces_run(&left, &right, 1, false);
     assert!(!overlap);
     assert_eq!(pieces.right, [-1, 1, 0, 1, 2, -1]);
     assert_eq!(pieces.first_cell, [0, 1, 3, 3, 5, 6]);
     assert_eq!(pieces.cells, [1, 2, 2, 2, 1, 2]);
-    assert!(interval_pieces_run(&right, &left, 1).1);
+    assert!(interval_pieces_run(&right, &left, 1, false).1);
+    let (first, _) = interval_pieces_run(&left, &right, 1, true);
+    assert_eq!(first.right, [-1, 1, 0, 2, -1]);
+    assert_eq!(first.cells, [1, 2, 2, 1, 2]);
+}
+
+#[test]
+fn nested_matches_do_not_expand_the_first_winner() {
+    let side = |n: usize| Side {
+        rows: (0..n).collect(),
+        key: vec![0; n],
+        offset: vec![0; n],
+        start: (0..n as i64).collect(),
+        cells: (0..n as i64).map(|i| 20000 - 2 * i).collect(),
+    };
+    let (pieces, _) = interval_pieces_run(&side(1), &side(10000), 1, true);
+    assert_eq!(pieces.right, [0]);
+    assert_eq!(pieces.cells, [20000]);
 }
 
 type PiecesResult = (
@@ -656,7 +681,7 @@ type PiecesResult = (
 /// first cell within the left row and the number of cells, and whether any
 /// left rows overlap within a key.
 #[pyfunction]
-#[pyo3(signature = (left, right, n_keys, step, with_secondary, left_rows, right_rows, n_threads = 0))]
+#[pyo3(signature = (left, right, n_keys, step, with_secondary, left_rows, right_rows, n_threads = 0, first_only = false))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn interval_pieces<'py>(
     py: Python<'py>,
@@ -668,6 +693,7 @@ pub(crate) fn interval_pieces<'py>(
     left_rows: Option<PyReadonlyArray1<'py, i64>>,
     right_rows: Option<PyReadonlyArray1<'py, i64>>,
     n_threads: usize,
+    first_only: bool,
 ) -> PyResult<PiecesResult> {
     let left = arrow_io::import_table(left)?;
     let right = arrow_io::import_table(right)?;
@@ -704,7 +730,7 @@ pub(crate) fn interval_pieces<'py>(
             step,
             with_secondary,
         )?;
-        Ok(interval_pieces_run(&left, &right, step))
+        Ok(interval_pieces_run(&left, &right, step, first_only))
     };
     let (pieces, overlap) = py
         .detach(|| with_threads(n_threads, run).and_then(|result| result))
