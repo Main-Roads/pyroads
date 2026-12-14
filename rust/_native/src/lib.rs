@@ -7,6 +7,8 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+#[cfg(feature = "alloc-stats")]
+mod allocations;
 mod arrow_io;
 mod checks;
 mod encode;
@@ -2398,6 +2400,8 @@ fn segment_ids_by_true_discontinuity<'py>(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "alloc-stats")]
+    m.add_function(wrap_pyfunction!(allocations::allocation_stats, m)?)?;
     m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
     m.add_function(wrap_pyfunction!(global_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_default_threads, m)?)?;
