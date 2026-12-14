@@ -59,15 +59,15 @@
 
 ### Performance
 
-The segmenter, homogeneous segmentation, `make_segments` and `stretch` now
-make one native call each, like the merge: key encoding, checks, sorting and
-the per-group work run in Rust, on several threads, and read pandas and
-Polars columns through Arrow without converting one into the other. Only
-row positions come back, and each library copies its own pass-through
-columns once.
+The segmenter, homogeneous segmentation, `make_segments` and `stretch` use
+native kernels that read pandas and Polars columns through Arrow. Row
+positions let each library gather pass-through columns. Homogeneous
+segmentation keeps pandas length reductions for numerical parity and
+defers building the variable matrix until a split is needed.
 
-Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
-12-core Linux machine (`benchmarks/run.py`):
+Earlier development measurements, 0.9.1 -> 0.10.0, on one 12-core Linux
+machine (`benchmarks/run.py`). Peaks are warm RSS increases above live
+inputs, not allocated bytes; allocator reuse can give a zero increase.
 
 | Workload | Rows in | pandas: ms | pandas: peak MiB | Polars: ms | Polars: peak MiB |
 |---|---:|---:|---:|---:|---:|
@@ -81,9 +81,13 @@ Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
 | `stretch` | 200,000 | 101 -> 53 | 99 -> 53 | 769 -> 41 | 154 -> 46 |
 | `get_segments` on a 1 m grid | 500 | 352 -> 19 | 57 -> 0 | 332 -> 29 | 57 -> 0 |
 
-- Inputs with `object` or `category` text columns and small inputs (a few
-  hundred rows, one group) are faster than in 0.9.1 too, and importing
-  pyroads is about 15% faster.
+- Overlay merges two ordered endpoint streams. Normalised cross-sections
+  emit measures once per section rather than deduplicating a wide result.
+- Numeric merge actions share reordered source columns. Results return to
+  target order in place and Polars text results are gathered without lists.
+- Non-overlapping run summaries group keys in Rust. Common single-measure
+  Polars summaries bypass pandas. Only floating sums and means revisit each
+  virtual cell for compensated addition.
 - `get_segments` no longer stretches rows onto the grid of the greatest
   common divisor of their lengths when rows do not overlap: one 1,001 m row
   among 1,000 m rows used to multiply the rows a thousandfold. Built-in
@@ -102,6 +106,12 @@ Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
 - The extension is built with link-time optimisation (1.7 MB -> 1.1 MB).
 
 ### Fixed
+
+- Native thread defaults also cover helpers and fallback kernels.
+- Unsigned keys sort correctly above `2**63 - 1`; mixing such keys with
+  signed integer keys raises an error instead of aliasing negative values.
+- Polars callback masks are independent per output. All-NaN groups have no
+  valid operands for reductions such as `max` and `mean`.
 
 - With Polars input, `segment_by_categories_and_slk_discontinuities` and the
   `_true_` variant returned ids in sorted order, so they landed on the wrong

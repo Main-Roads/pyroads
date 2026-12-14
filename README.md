@@ -164,10 +164,20 @@ matched and receive empty results. The `legacy` argument is deprecated: it is
 still accepted, but it warns and has no effect, since the legacy
 implementation was removed in 0.10. It will be removed in 1.0.
 
+The native kernels can borrow buffers while Python's GIL is released.
+Do not mutate or resize inputs or their aliases (including the original
+NumPy arrays) until the call returns. Concurrent reads are fine.
+
+Row positions use the platform's native width. Group codes are 32-bit:
+an operation that exceeds their distinct-key capacity raises `ValueError`.
+Unsigned keys retain their full order. When joining signed and unsigned
+integer columns, convert both to a common type first if the unsigned
+values exceed `2**63 - 1`.
+
 #### Threads
 
-The merge, the segmenter, homogeneous segmentation, `make_segments` and
-`stretch` run their native work in parallel on a Rayon thread pool. Two
+The merge, the segmenter, homogeneous segmentation and reshape operations
+run parallel native work on a Rayon thread pool. Two
 independent pools may be active, each sized to all logical CPUs by default:
 
 | Environment variable | Controls |
@@ -357,8 +367,8 @@ cargo check --manifest-path rust/_native/Cargo.toml
 
 Do not commit locally generated `.so`, `.pyd`, `target/`, virtual-environment,
 or cache files. They are ignored by the repository. Native binaries are
-platform- and Python-version-specific; distributable wheels must be built for
-each supported platform and interpreter combination.
+platform-specific; one `cp310-abi3` wheel per supported platform serves
+the tested regular CPython versions.
 
 ### Command-line interface and benchmarks
 
@@ -373,11 +383,27 @@ pandas, Polars, `object` and `category` inputs, at full size and small:
 uv run python benchmarks/run.py --kinds pandas object category polars --import-time
 uv run python benchmarks/run.py --scale 0.0005 --kinds pandas object category polars
 uv run python benchmarks/run.py --save after.json --compare before.json
+uv run python benchmarks/run.py --only split_single split_skew interval_dense get_segments_max xsec_normalised shs
+uv run python benchmarks/run.py --threads 2 --only merge_wide merge_concurrent
 ```
 
 Compare runs from the same machine only; `benchmarks/baseline-0.9.1.json`
 records 0.9.1 on the machine that wrote it. CI runs the harness as an
 advisory job and uploads the results.
+
+Alternate the two release builds on the same idle host with the same
+dependencies and thread settings. Compare medians and spreads, not the
+fastest call. `peak_mib` is the extra resident memory of a **warm** call;
+zero can mean allocator reuse. The JSON also reports cold peak and increase,
+retained RSS after releasing the output, and logical output bytes. Cases
+with different row counts are not comparable.
+
+For allocation diagnostics, build locally with `--features alloc-stats`
+and run `benchmarks/run.py --allocations --save allocations.json` directly
+with the environment's Python. The separate traced call reports Python
+allocations and the extension's Rust heap peak above live allocations,
+not memory borrowed from the input engines. Rebuild without that feature
+before timing. See [the harness](benchmarks/run.py) for the commands.
 
 Compare pandas and Polars inputs for the same merge:
 
