@@ -54,16 +54,17 @@
   `cross_sections_normalised`, `split_rows_by_segmentation`,
   `segment_by_categories_and_slk_discontinuities` (and the `_true_` variant),
   `split_rows_by_category_to_max_segment_length`, both homogeneous
-  segmentation methods, `make_segments` and `stretch`. Results do not depend
-  on the thread count.
+  segmentation methods, `make_segments`, `stretch`, `get_segments` and
+  `interval_merge`. Results do not depend on the thread count.
 
 ### Performance
 
 The segmenter, homogeneous segmentation, `make_segments` and `stretch` use
 native kernels that read pandas and Polars columns through Arrow. Row
 positions let each library gather pass-through columns. Homogeneous
-segmentation keeps pandas length reductions for numerical parity and
-defers building the variable matrix until a split is needed.
+segmentation keeps pandas length reductions where needed for numerical
+parity. Bisection borrows ordered Float64 variables and gathers other
+variables only when a split is needed.
 
 Earlier development measurements, 0.9.1 -> 0.10.0, on one 12-core Linux
 machine (`benchmarks/run.py`). Peaks are warm RSS increases above live
@@ -81,10 +82,11 @@ inputs, not allocated bytes; allocator reuse can give a zero increase.
 | `stretch` | 200,000 | 101 -> 53 | 99 -> 53 | 769 -> 41 | 154 -> 46 |
 | `get_segments` on a 1 m grid | 500 | 352 -> 19 | 57 -> 0 | 332 -> 29 | 57 -> 0 |
 
-- Overlay merges two ordered endpoint streams. Normalised cross-sections
-  emit measures once per section rather than deduplicating a wide result.
-- Numeric merge actions share reordered source columns. Results return to
-  target order in place and Polars text results are gathered without lists.
+- Overlay merges two ordered endpoint streams. Cross-sections read events
+  from sorted positions and emit normalised measures once per section.
+- Merge actions read values through a shared permutation instead of copying
+  reordered columns. Results return to target order in place and Polars text
+  results are gathered without lists.
 - Non-overlapping run summaries group keys in Rust. Common single-measure
   Polars summaries bypass pandas. Only floating sums and means revisit each
   virtual cell for compensated addition.
@@ -96,8 +98,9 @@ inputs, not allocated bytes; allocator reuse can give a zero increase.
   functions are called once per segment with its values (one per grid cell),
   so results are unchanged.
 - `interval_merge` no longer stretches both inputs onto the common grid and
-  joins the cells: a native call finds where left rows meet right rows, and
-  the summaries are computed from those pieces. 20,000 left rows against
+  joins the cells: a native sweep finds where left rows meet right rows.
+  Where only the first match counts, it skips shadowed matches before
+  constructing summary inputs. 20,000 left rows against
   100,000 right rows on a 20 m grid: about 4.4 s and 66 MiB -> 0.37 s and
   15 MiB (with the corrected output above). Overlapping left rows, right
   rows kept apart by split columns, and other summaries still use the grid.

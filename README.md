@@ -192,8 +192,9 @@ driver, size them so that together they do not exceed the cores available.
 `pyroads.set_num_threads(4)` makes every later pyroads call in the process use
 four threads (`pyroads.set_num_threads(None)` restores the default), and
 `n_jobs=4` does the same for one call, for example
-`on_slk_intervals(..., n_jobs=4)` or `cross_sections(..., n_jobs=4)`. Results
-do not depend on the number of threads.
+`on_slk_intervals(..., n_jobs=4)`, `cross_sections(..., n_jobs=4)` or
+`interval_merge(..., n_jobs=4)`. Results do not depend on the number of
+threads.
 
 ### Fetching Main Roads WA data
 
@@ -449,8 +450,8 @@ wrote most of the functionality in the former `merge-segments`,
 Dagmawi Tadesse consolidated these packages into the `pyroads` repository,
 preserving their public APIs for backward compatibility, and delivered
 performance improvements through NumPy vectorisation, Numba JIT compilation,
-and a Rust extension (PyO3 and Rayon) that is now the default backend, with
-the Numba/Python implementations retained as a fallback.
+and a Rust extension (PyO3 and Rayon). As of 0.10.0 the Rust extension is
+required; there is no Numba fallback.
 
 ## Disclaimer
 
