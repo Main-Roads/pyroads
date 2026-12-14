@@ -1,29 +1,63 @@
-import numpy as np
+from typing import Any, List, Sequence, Tuple
+
 import pandas as pd
-from typing import Any, List, Tuple
 
+from pyroads._backend import native
+from . import _native_frames as frames
 
-def _grouped_measures(df, categories: List[str], measure: Tuple[str, str]):
-    """Return group codes and measure columns for rows with complete keys, stably sorted by group.
-
-    Groups are numbered in sorted key order, the order `df.groupby(categories)` iterates them.
-    """
-    by: Any = categories[0] if len(categories) == 1 else categories
-    codes = df.groupby(by, sort=True).ngroup().fillna(-1).to_numpy(dtype=np.int64)
-    rows = np.flatnonzero(codes >= 0)
-    rows = rows[np.argsort(codes[rows], kind="stable")]
-    return (
-        codes[rows],
-        rows,
-        df[measure[0]].to_numpy()[rows],
-        df[measure[1]].to_numpy()[rows],
-    )
+# Modes of `native.check_measure`.
+_LINEAR, _ORDERED, _MONOTONIC = 0, 1, 2
 
 
 def _group_label(df, categories: List[str], row: int):
-    values = [df[category].iloc[row] for category in categories]
-    values = [value.item() if isinstance(value, np.generic) else value for value in values]
+    values = [frames.value_at(df, category, row) for category in categories]
     return values[0] if len(categories) == 1 else tuple(values)
+
+
+def _check_measure(df, categories: Sequence[str], measure: Sequence[str], mode: int):
+    kind = frames.kind_of(df)
+    keys = frames.key_columns(kind, [df], categories)[0] if categories else []
+    table = frames.table(kind, [*keys, *frames.measure_columns(kind, df, measure)])
+    return native.check_measure(table, len(keys), mode)
+
+
+def raise_linear_index_failure(code: int, measure: Sequence[str]) -> None:
+    """Raise the `check_linear_index` error for a native failure code."""
+    column_names = ", ".join(measure)
+    if code == 1:
+        raise ValueError(f"The columns ({column_names}) contain at least one NaN value")
+    if code == 2:
+        raise ValueError(
+            f"The columns ({column_names}) contain at least one row where the first column is greater than the second"
+        )
+    raise ValueError(f"The columns ({column_names}) contain at least one zero length segment")
+
+
+def raise_ordered_failure(check: int, df, measure: Tuple[str, str], categories: List[str], row: int) -> None:
+    """Raise the `check_linear_index_is_ordered_and_disjoint` error for a native failure."""
+    group_index = _group_label(df, categories, row)
+    if check == 0:
+        raise ValueError(
+            f"The column {measure[0]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
+        )
+    if check == 1:
+        raise ValueError(
+            f"The column {measure[1]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
+        )
+    raise ValueError(
+        f"The columns {measure} have rows which are not disjoint intervals for the group {categories}:{group_index}."
+    )
+
+
+def measures_are_numeric(df, *measures: Tuple[str, str]) -> bool:
+    """Whether every measure column is numeric; if not, raise the error
+    `check_linear_index` gives for the measures in turn (or return False if
+    none does, which cannot happen for a non-numeric column)."""
+    if all(frames.is_numeric(df, name) for measure in measures for name in measure):
+        return True
+    for measure in measures:
+        check_linear_index(frames.select(df, measure))
+    return False
 
 
 def check_monotonically_increasing_segments(df, categories:List[str], measure:Tuple[str,str]):
@@ -33,15 +67,7 @@ def check_monotonically_increasing_segments(df, categories:List[str], measure:Tu
 
     - Note: does not perform a sort. Input data must be pre-sorted by measure[0]
     """
-    codes, _rows, measure_from, measure_to = _grouped_measures(df, categories, measure)
-    if len(codes) == 0:
-        return True
-    previous_to = np.empty(len(codes), dtype=np.result_type(measure_to.dtype, np.int64))
-    previous_to[1:] = measure_to[:-1]
-    group_start = np.ones(len(codes), dtype=bool)
-    group_start[1:] = codes[1:] != codes[:-1]
-    previous_to[group_start] = 0
-    return bool(np.all(measure_from >= previous_to))
+    return _check_measure(df, categories, measure, _MONOTONIC) is None
 
 def check_no_reversed_segments(df, measure:Tuple[str,str]):
     """
@@ -49,10 +75,16 @@ def check_no_reversed_segments(df, measure:Tuple[str,str]):
 
     measure might be `("true_from", "true_to")` for example.
     """
-    return (df[measure[0]]<=df[measure[1]]).all()
+    if isinstance(df, pd.DataFrame):
+        return (df[measure[0]]<=df[measure[1]]).all()
+    import numpy as np
+
+    start = df[measure[0]].to_numpy().astype(np.float64)
+    end = df[measure[1]].to_numpy().astype(np.float64)
+    return np.bool_((start <= end).all())
 
 
-def check_linear_index(measure:pd.DataFrame) -> None:
+def check_linear_index(measure:Any) -> None:
     """
     Take a dataframe consisting of exactly two numerical columns,
     representing ("slk_from","slk_to") or ("true_from", "true_to")
@@ -77,31 +109,19 @@ def check_linear_index(measure:pd.DataFrame) -> None:
     check_linear_index(df[["true_from", "true_to"]])
     ```
     """
-    column_names = ', '.join(measure.columns.to_list())
+    names = frames.column_names(measure)
+    column_names = ', '.join(str(name) for name in names)
 
-    if len(measure.columns)!=2:
+    if len(names)!=2:
         raise ValueError(f"A measure must consist of exactly two columns; found ({column_names})")
 
-    if not pd.api.types.is_numeric_dtype(measure.dtypes.iloc[0]):
-        raise TypeError(f"The column {measure.columns[0]} is not a numeric dtype; {measure.dtypes.iloc[0]}")
+    for name in names:
+        if not frames.is_numeric(measure, name):
+            raise TypeError(f"The column {name} is not a numeric dtype; {frames.dtype_of(measure, name)}")
 
-    if not pd.api.types.is_numeric_dtype(measure.dtypes.iloc[1]):
-        raise TypeError(f"The column {measure.columns[1]} is not a numeric dtype; {measure.dtypes.iloc[1]}")
-
-    if measure.isna().sum().sum() > 0:
-        raise ValueError(
-            f"The columns ({column_names}) contain at least one NaN value"
-        )
-
-    if (measure.iloc[:,0] > measure.iloc[:,1]).any():
-        raise ValueError(
-            f"The columns ({column_names}) contain at least one row where the first column is greater than the second"
-        )
-    
-    if (measure.iloc[:,0] == measure.iloc[:,1]).any():
-        raise ValueError(
-            f"The columns ({column_names}) contain at least one zero length segment"
-        )
+    failure = _check_measure(measure, [], names, _LINEAR)
+    if failure is not None:
+        raise_linear_index_failure(failure[0], names)
 
 
 def check_linear_index_is_ordered_and_disjoint(df, measure:Tuple[str,str], categories:List[str]):
@@ -118,29 +138,6 @@ def check_linear_index_is_ordered_and_disjoint(df, measure:Tuple[str,str], categ
 
     Rows with a missing value in any of `categories` are not checked.
     """
-
-    codes, rows, measure_from, measure_to = _grouped_measures(df, categories, measure)
-    same_group = codes[1:] == codes[:-1]
-    # Comparisons are written so that NaN counts as a failure.
-    failures = (
-        same_group & ~(measure_from[1:] >= measure_from[:-1]),
-        same_group & ~(measure_to[1:] >= measure_to[:-1]),
-        same_group & ~(measure_from[1:] >= measure_to[:-1]),
-    )
-    failing_groups = [codes[1:][failure] for failure in failures]
-    first_group = min((int(groups[0]) for groups in failing_groups if len(groups)), default=None)
-    if first_group is None:
-        return
-    check = next(index for index, groups in enumerate(failing_groups) if len(groups) and groups[0] == first_group)
-    group_index = _group_label(df, categories, int(rows[np.searchsorted(codes, first_group)]))
-    if check == 0:
-        raise ValueError(
-            f"The column {measure[0]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
-        )
-    if check == 1:
-        raise ValueError(
-            f"The column {measure[1]} is not monotonic increasing for the group {categories}:{group_index}. Please try sorting your dataset by {measure[0]}. Otherwise remove overlapping segments."
-        )
-    raise ValueError(
-        f"The columns {measure} have rows which are not disjoint intervals for the group {categories}:{group_index}."
-    )
+    failure = _check_measure(df, categories, measure, _ORDERED)
+    if failure is not None:
+        raise_ordered_failure(failure[0], df, measure, categories, failure[1])

@@ -7,8 +7,9 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 mod arrow_io;
+mod checks;
 mod encode;
-mod order;
+mod segment;
 
 #[cfg(test)]
 type OverlapResult = (Vec<i64>, Vec<i64>, Vec<f64>);
@@ -454,28 +455,6 @@ impl OverlayRows {
         self.original_index.extend(other.original_index);
         self.additional_index.extend(other.additional_index);
     }
-
-    #[allow(clippy::type_complexity)]
-    fn into_python(
-        self,
-        py: Python<'_>,
-    ) -> (
-        Py<PyArray1<f64>>,
-        Py<PyArray1<f64>>,
-        Py<PyArray1<f64>>,
-        Py<PyArray1<f64>>,
-        Py<PyArray1<i64>>,
-        Py<PyArray1<i64>>,
-    ) {
-        (
-            PyArray1::from_vec(py, self.true_from).unbind(),
-            PyArray1::from_vec(py, self.true_to).unbind(),
-            PyArray1::from_vec(py, self.slk_from).unbind(),
-            PyArray1::from_vec(py, self.slk_to).unbind(),
-            PyArray1::from_vec(py, self.original_index).unbind(),
-            PyArray1::from_vec(py, self.additional_index).unbind(),
-        )
-    }
 }
 
 /// Sorted from/to events of two segmentations for one or more groups.
@@ -490,32 +469,6 @@ struct OverlayEvents<'a> {
 }
 
 impl<'a> OverlayEvents<'a> {
-    fn new(
-        measure_true: &'a [f64],
-        measure_slk: &'a [f64],
-        event_type: &'a [i64],
-        df_num: &'a [i64],
-        original_index: &'a [i64],
-    ) -> PyResult<Self> {
-        let count = measure_true.len();
-        if measure_slk.len() != count
-            || event_type.len() != count
-            || df_num.len() != count
-            || original_index.len() != count
-        {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "overlay event arrays must have matching lengths",
-            ));
-        }
-        Ok(OverlayEvents {
-            measure_true,
-            measure_slk,
-            event_type,
-            df_num,
-            original_index,
-        })
-    }
-
     /// Sweep events `start..end` and emit one row per interval covered by
     /// either segmentation.
     fn sweep(&self, start: usize, end: usize) -> OverlayRows {
@@ -568,53 +521,7 @@ impl<'a> OverlayEvents<'a> {
     }
 }
 
-/// Sweep every group in one call, releasing the GIL. Returns the six arrays
-/// of `overlay_events` for all groups concatenated, plus `row_offsets`: the
-/// rows of group `g` are `row_offsets[g]..row_offsets[g + 1]`.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn overlay_events_batch<'py>(
-    py: Python<'py>,
-    event_measure_true: PyReadonlyArray1<'py, f64>,
-    event_measure_slk: PyReadonlyArray1<'py, f64>,
-    event_type: PyReadonlyArray1<'py, i64>,
-    event_df_num: PyReadonlyArray1<'py, i64>,
-    event_original_index: PyReadonlyArray1<'py, i64>,
-    group_offsets: PyReadonlyArray1<'py, i64>,
-) -> PyResult<(
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<i64>>,
-)> {
-    let events = OverlayEvents::new(
-        event_measure_true.as_slice()?,
-        event_measure_slk.as_slice()?,
-        event_type.as_slice()?,
-        event_df_num.as_slice()?,
-        event_original_index.as_slice()?,
-    )?;
-    let offsets = to_offsets("group_offsets", group_offsets.as_slice()?)?;
-    check_offsets("group_offsets", &offsets, events.measure_true.len())
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-    let (rows, row_offsets) = py.detach(|| overlay_events_run(&events, &offsets));
-    let (true_from, true_to, slk_from, slk_to, original_index, additional_index) =
-        rows.into_python(py);
-    Ok((
-        true_from,
-        true_to,
-        slk_from,
-        slk_to,
-        original_index,
-        additional_index,
-        PyArray1::from_vec(py, row_offsets).unbind(),
-    ))
-}
-
+#[cfg(test)]
 fn overlay_events_run(events: &OverlayEvents, offsets: &[usize]) -> (OverlayRows, Vec<i64>) {
     let groups = offsets.len().saturating_sub(1);
     let parallel = groups > 1 && events.measure_true.len() >= PARALLEL_MIN_ITEMS;
@@ -644,6 +551,7 @@ struct CrossSectionRows {
 }
 
 impl CrossSectionRows {
+    #[cfg(test)]
     fn append(&mut self, other: CrossSectionRows, section_offset: i64) {
         self.true_from.extend(other.true_from);
         self.true_to.extend(other.true_to);
@@ -672,18 +580,7 @@ struct CrossSectionEvents<'a> {
 }
 
 impl<'a> CrossSectionEvents<'a> {
-    fn validate(&self) -> Result<(), String> {
-        let count = self.measure_true.len();
-        if self.measure_slk.len() != count
-            || self.event_type.len() != count
-            || self.path.len() != count
-            || self.source.len() != count
-        {
-            return Err("cross-section event arrays must have matching lengths".to_string());
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn slice(&self, start: usize, end: usize) -> CrossSectionEvents<'a> {
         CrossSectionEvents {
             measure_true: &self.measure_true[start..end],
@@ -859,59 +756,7 @@ fn cross_sections_group(
     Ok(section_number + 1)
 }
 
-/// Sweep every group in one call, releasing the GIL. Section numbers run
-/// consecutively across groups. Returns
-/// `(true_from, true_to, slk_from, slk_to, path, source, overlap, section)`.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn cross_sections_batch<'py>(
-    py: Python<'py>,
-    event_measure_true: PyReadonlyArray1<'py, f64>,
-    event_measure_slk: PyReadonlyArray1<'py, f64>,
-    event_type: PyReadonlyArray1<'py, i64>,
-    event_path: PyReadonlyArray1<'py, i64>,
-    event_source: PyReadonlyArray1<'py, i64>,
-    group_offsets: PyReadonlyArray1<'py, i64>,
-) -> PyResult<(
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<i64>>,
-    Py<PyArray1<f64>>,
-    Py<PyArray1<i64>>,
-)> {
-    let events = CrossSectionEvents {
-        measure_true: event_measure_true.as_slice()?,
-        measure_slk: event_measure_slk.as_slice()?,
-        event_type: event_type.as_slice()?,
-        path: event_path.as_slice()?,
-        source: event_source.as_slice()?,
-    };
-    events
-        .validate()
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let offsets = to_offsets("group_offsets", group_offsets.as_slice()?)?;
-    check_offsets("group_offsets", &offsets, events.measure_true.len())
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-    let rows = py
-        .detach(|| cross_sections_run(&events, &offsets))
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-
-    Ok((
-        PyArray1::from_vec(py, rows.true_from).unbind(),
-        PyArray1::from_vec(py, rows.true_to).unbind(),
-        PyArray1::from_vec(py, rows.slk_from).unbind(),
-        PyArray1::from_vec(py, rows.slk_to).unbind(),
-        PyArray1::from_vec(py, rows.path).unbind(),
-        PyArray1::from_vec(py, rows.source).unbind(),
-        PyArray1::from_vec(py, rows.overlap).unbind(),
-        PyArray1::from_vec(py, rows.section).unbind(),
-    ))
-}
-
+#[cfg(test)]
 fn cross_sections_run(
     events: &CrossSectionEvents,
     offsets: &[usize],
@@ -1573,26 +1418,6 @@ type MergeFramesResult = (
     Vec<Py<PyArray1<i64>>>,
     usize,
 );
-
-/// The order of rows by group, then measure, then a tie-break key, then
-/// position, like ``np.lexsort((tie, measure, group))`` without rows whose
-/// group is negative.
-#[pyfunction]
-fn order_events<'py>(
-    py: Python<'py>,
-    group: PyReadonlyArray1<'py, i64>,
-    measure: PyReadonlyArray1<'py, f64>,
-    tie: PyReadonlyArray1<'py, i64>,
-    n_groups: usize,
-) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    let group = group.as_slice()?;
-    let measure = measure.as_slice()?;
-    let tie = tie.as_slice()?;
-    let order = py
-        .detach(|| order::order_by_group_measure_tie(group, measure, tie, n_groups))
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    Ok(PyArray1::from_vec(py, order))
-}
 
 type IdPair = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
 
@@ -2509,8 +2334,10 @@ fn segment_ids_by_true_discontinuity<'py>(
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(segment::cross_sections_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(segment::overlay_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(segment::check_measure, m)?)?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(order_events, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
     m.add_function(wrap_pyfunction!(homogeneous_splits, m)?)?;
@@ -2523,8 +2350,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cumulative_p, m)?)?;
     m.add_function(wrap_pyfunction!(cumulative_q, m)?)?;
     m.add_function(wrap_pyfunction!(longest_overlap_positions_grouped, m)?)?;
-    m.add_function(wrap_pyfunction!(overlay_events_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(cross_sections_batch, m)?)?;
     Ok(())
 }
 

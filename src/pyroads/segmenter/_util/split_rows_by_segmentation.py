@@ -2,10 +2,14 @@ from typing import Any, List, Tuple
 import pandas
 import numpy as np
 
-from pyroads import _edge
 from pyroads._backend import native
-from .check_segmentation import check_linear_index, check_linear_index_is_ordered_and_disjoint
-from ._kernels import overlay_events_batch
+from . import _native_frames as frames
+from .check_segmentation import (
+    check_linear_index,
+    check_linear_index_is_ordered_and_disjoint,
+    raise_linear_index_failure,
+    raise_ordered_failure,
+)
 
 def _check_columns_present(name, df, column_names, df_name):
     if not all(item in df.columns for item in column_names):
@@ -35,6 +39,10 @@ def split_rows_by_segmentation(
     used with `.iloc[]` (not `.loc[]`) to retrieved rows from the original
     dataframes. This limitation may be removed in the future.
 
+    Both segmentations must be pandas DataFrames or both Polars DataFrames;
+    the result has the same type. In a Polars result, rows without an original
+    or additional row hold null in those columns.
+
     Args:
         original_segmentation: A non-overlapping (in `measure_true`) segmentation over `categories`
         additional_segmentation: used to split `original_segmentation`
@@ -49,6 +57,101 @@ def split_rows_by_segmentation(
     if (name_original_index==name_additional_index):
         raise ValueError(f"`name_original_index` and `name_additional_index` cannot be the same: {name_original_index}")
     
+    kind = frames.kind_of(original_segmentation, additional_segmentation)
+    if kind == "pandas":
+        _check_range_indexes(original_segmentation, additional_segmentation)
+
+    # check that all columns required by the parameters are present
+    _check_columns_present("categories",   original_segmentation, categories,   "original_segmentation")
+    _check_columns_present("measure_slk",  original_segmentation, measure_slk,  "original_segmentation")
+    _check_columns_present("measure_true", original_segmentation, measure_true, "original_segmentation")
+    
+    _check_columns_present("categories",   additional_segmentation, categories,   "additional_segmentation")
+    _check_columns_present("measure_slk",  additional_segmentation, measure_slk,  "additional_segmentation")
+    _check_columns_present("measure_true", additional_segmentation, measure_true, "additional_segmentation")
+
+    segmentations = (original_segmentation, additional_segmentation)
+    checked = ((*measure_slk, *measure_true), (*measure_true,) if relax_slk_checks else (*measure_slk, *measure_true))
+    if not all(frames.is_numeric(frame, name) for frame, names in zip(segmentations, checked) for name in names):
+        # Raise the error the first failing check gives.
+        for frame, check_slk in ((original_segmentation, True), (additional_segmentation, not relax_slk_checks)):
+            if check_slk:
+                check_linear_index(frames.select(frame, measure_slk))
+            check_linear_index(frames.select(frame, measure_true))
+            check_linear_index_is_ordered_and_disjoint(frame, measure_true, categories)
+
+    keys = frames.key_columns(kind, segmentations, categories)
+    tables = [
+        frames.table(kind, [*frame_keys, *frames.measure_columns(kind, frame, [*measure_slk, *measure_true])])
+        for frame_keys, frame in zip(keys, segmentations)
+    ]
+    failure, true_from, true_to, slk_from, slk_to, original_index, additional_index, key_row = native.overlay_frames(
+        *tables, len(categories), relax_slk_checks
+    )
+    if failure is not None:
+        part, measure, check, row = failure
+        if measure < 2:
+            raise_linear_index_failure(check, measure_true if measure else measure_slk)
+        raise_ordered_failure(check, segmentations[part], measure_true, categories, row)
+
+    columns: dict[str, Any] = {
+        category: _key_values(segmentations, category, key_row) for category in categories
+    }
+    columns[measure_slk[0]] = slk_from
+    columns[measure_slk[1]] = slk_to
+    columns[measure_true[0]] = true_from
+    columns[measure_true[1]] = true_to
+    # TODO: `name_original_index` and `name_additional_index` would be integers if every row had a value.
+    original_index = np.where(original_index >= 0, original_index, np.nan)
+    additional_index = np.where(additional_index >= 0, additional_index, np.nan)
+    if kind == "polars":
+        import polars as pl
+
+        columns[name_original_index] = pl.Series(original_index).fill_nan(None)
+        columns[name_additional_index] = pl.Series(additional_index).fill_nan(None)
+        return pl.DataFrame(columns)
+    if len(true_from) == 0:
+        result: Any = pandas.DataFrame(
+            {column: [] for column in [*categories, *measure_slk, *measure_true, name_original_index, name_additional_index]}
+        )
+        result[name_original_index] = result[name_original_index].astype("f8")
+        result[name_additional_index] = result[name_additional_index].astype("f8")
+        return result
+    columns[name_original_index] = original_index
+    columns[name_additional_index] = additional_index
+    return pandas.DataFrame(columns)
+
+
+def _key_values(segmentations: Tuple[Any, Any], name: str, key_row: np.ndarray) -> Any:
+    """Key column ``name`` at rows of the two segmentations stacked."""
+    first, second = segmentations
+    n_first = len(first)
+    if frames.dtype_of(first, name) != frames.dtype_of(second, name):
+        # The stacked column has the two columns' common type.
+        if isinstance(first, pandas.DataFrame):
+            stacked = pandas.concat([first[name], second[name]], ignore_index=True)
+            return frames.gather(pandas.DataFrame({name: stacked}), name, key_row)
+        import polars as pl
+
+        stacked = pl.concat([first.select(name), second.select(name)], how="vertical_relaxed")
+        return frames.gather(stacked, name, key_row)
+    in_first = key_row < n_first
+    if in_first.all():
+        return frames.gather(first, name, key_row)
+    if not in_first.any():
+        return frames.gather(second, name, key_row - n_first)
+    head = frames.gather(first, name, key_row[in_first])
+    tail = frames.gather(second, name, key_row[~in_first] - n_first)
+    order = np.argsort(np.concatenate([np.flatnonzero(in_first), np.flatnonzero(~in_first)]))
+    if isinstance(first, pandas.DataFrame):
+        joined = pandas.concat([pandas.Series(head), pandas.Series(tail)], ignore_index=True).take(order)
+        return joined.reset_index(drop=True)
+    import polars as pl
+
+    return pl.concat([head, tail]).gather(order)
+
+
+def _check_range_indexes(original_segmentation: Any, additional_segmentation: Any) -> None:
     # force the user to drop any multi-index
     if isinstance(original_segmentation.index, pandas.MultiIndex):
         raise ValueError("`original_segmentation` has a MultiIndex which is not supported. Please use `original_segmentation.reset_index()`")
@@ -67,89 +170,3 @@ def split_rows_by_segmentation(
         raise ValueError("`original_segmentation` index is not a RangeIndex (0,1,2,3,...). This will cause problems downstream due to the index not being preserved. This will be fixed in the future. Please use `original_segmentation.reset_index()`")
     if not (additional_segmentation.index == pandas.RangeIndex(len(additional_segmentation.index))).all():
         raise ValueError("`additional_segmentation` index is not a RangeIndex (0,1,2,3,...). This will cause problems downstream due to the index not being preserved. This will be fixed in the future. Please use `additional_segmentation.reset_index()`")
-
-    # check that all columns required by the parameters are present
-    _check_columns_present("categories",   original_segmentation, categories,   "original_segmentation")
-    _check_columns_present("measure_slk",  original_segmentation, measure_slk,  "original_segmentation")
-    _check_columns_present("measure_true", original_segmentation, measure_true, "original_segmentation")
-    
-    _check_columns_present("categories",   additional_segmentation, categories,   "additional_segmentation")
-    _check_columns_present("measure_slk",  additional_segmentation, measure_slk,  "additional_segmentation")
-    _check_columns_present("measure_true", additional_segmentation, measure_true, "additional_segmentation")
-
-    check_linear_index(original_segmentation[list(measure_slk)])
-    check_linear_index(original_segmentation[list(measure_true)])
-    check_linear_index_is_ordered_and_disjoint(original_segmentation, measure_true, categories)
-
-    if not relax_slk_checks:
-        check_linear_index(additional_segmentation[list(measure_slk)])
-    check_linear_index(additional_segmentation[list(measure_true)])
-    check_linear_index_is_ordered_and_disjoint(additional_segmentation, measure_true, categories)
-    
-
-    segmentations = (original_segmentation, additional_segmentation)
-    row_counts = [len(segmentation.index) for segmentation in segmentations]
-    # Rows of both segmentations, original first; positions are the integer
-    # indexes returned in the result.
-    keys = pandas.concat([segmentation[categories] for segmentation in segmentations], ignore_index=True)
-    df_num = np.repeat(np.array([0, 1], dtype=np.int64), row_counts)
-    position = np.concatenate([np.arange(count, dtype=np.int64) for count in row_counts])
-    group_code = keys.groupby(categories, sort=True).ngroup().fillna(-1).to_numpy(dtype=np.int64)
-
-    def measure_values(column: str) -> np.ndarray:
-        return np.concatenate([segmentation[column].to_numpy(dtype=np.float64) for segmentation in segmentations])
-
-    # Two events per row: a "from" event (type 0) and a "to" event (type 1).
-    # Within a group, events are ordered by measure, then row position; from
-    # events come before to events, and at the same position the original
-    # segmentation's from event comes first and its to event last.
-    rows = np.flatnonzero(group_code >= 0)
-    event_row = np.concatenate([rows, rows])
-    event_type = np.repeat(np.array([0, 1], dtype=np.int64), len(rows))
-    event_measure_true = np.concatenate([measure_values(measure_true[0])[rows], measure_values(measure_true[1])[rows]])
-    event_measure_slk = np.concatenate([measure_values(measure_slk[0])[rows], measure_values(measure_slk[1])[rows]])
-    event_df_key = np.where(event_type == 0, df_num[event_row], 1 - df_num[event_row])
-    # Order like np.lexsort((df_key, type, position, measure, group)).
-    tie = (position[event_row] * 2 + event_type) * 2 + event_df_key
-    order = native.order_events(
-        np.ascontiguousarray(group_code[event_row], dtype=np.int64),
-        np.ascontiguousarray(event_measure_true, dtype=np.float64),
-        np.ascontiguousarray(tie, dtype=np.int64),
-        int(group_code.max(initial=-1)) + 1,
-    )
-    event_row = event_row[order]
-    event_groups = group_code[event_row]
-    group_count = int(event_groups.max(initial=-1)) + 1
-    group_offsets = np.zeros(group_count + 1, dtype=np.int64)
-    np.cumsum(np.bincount(event_groups, minlength=group_count), out=group_offsets[1:])
-
-    true_from, true_to, slk_from, slk_to, original_index, additional_index, row_offsets = overlay_events_batch(
-        event_measure_true[order],
-        event_measure_slk[order],
-        event_type[order],
-        df_num[event_row],
-        position[event_row],
-        group_offsets,
-    )
-    row_counts_per_group = np.diff(np.asarray(row_offsets, dtype=np.int64))
-    if row_counts_per_group.sum() == 0:
-        result: Any = pandas.DataFrame(
-            {column: [] for column in [*categories, *measure_slk, *measure_true, name_original_index, name_additional_index]}
-        )
-    else:
-        group_row = event_row[group_offsets[:-1]]
-        result_columns: dict[str, Any] = {}
-        rows = np.repeat(group_row, row_counts_per_group)
-        for category in categories:
-            result_columns[category] = _edge.gather(keys[category], rows)
-        result_columns[measure_slk[0]] = np.asarray(slk_from)
-        result_columns[measure_slk[1]] = np.asarray(slk_to)
-        result_columns[measure_true[0]] = np.asarray(true_from)
-        result_columns[measure_true[1]] = np.asarray(true_to)
-        result_columns[name_original_index] = np.where(np.asarray(original_index) >= 0, original_index, np.nan)
-        result_columns[name_additional_index] = np.where(np.asarray(additional_index) >= 0, additional_index, np.nan)
-        result = pandas.DataFrame(result_columns)
-    # TODO: `name_original_index` and `name_additional_index` would be integers if every row had a value.
-    result[name_original_index] = result[name_original_index].astype("f8")
-    result[name_additional_index] = result[name_additional_index].astype("f8")
-    return result
