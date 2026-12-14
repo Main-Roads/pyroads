@@ -565,10 +565,12 @@ fn overlay_events_run(events: &OverlayEvents, offsets: &[usize]) -> (OverlayRows
 
 #[derive(Default)]
 struct CrossSectionRows {
+    normalised: bool,
     true_from: Vec<f64>,
     true_to: Vec<f64>,
     slk_from: Vec<f64>,
     slk_to: Vec<f64>,
+    #[cfg(test)]
     path: Vec<i64>,
     source: Vec<i64>,
     overlap: Vec<f64>,
@@ -639,11 +641,14 @@ impl CrossSectionSweep {
         let (source_path, path_position) = (&self.source_path, &self.path_position);
         self.touched
             .sort_unstable_by_key(|&source| (path_position[source_path[source]], source));
-        for &source in &self.touched {
-            rows.true_from.push(measure_true.0);
-            rows.true_to.push(measure_true.1);
-            rows.slk_from.push(measure_slk.0);
-            rows.slk_to.push(measure_slk.1);
+        for (i, &source) in self.touched.iter().enumerate() {
+            if !rows.normalised || i == 0 {
+                rows.true_from.push(measure_true.0);
+                rows.true_to.push(measure_true.1);
+                rows.slk_from.push(measure_slk.0);
+                rows.slk_to.push(measure_slk.1);
+            }
+            #[cfg(test)]
             rows.path.push(self.paths[self.source_path[source]]);
             rows.source.push(source as i64 + self.source_offset);
             rows.overlap.push(self.overlap[source]);
