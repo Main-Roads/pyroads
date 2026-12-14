@@ -88,8 +88,15 @@ Median time and peak memory above the inputs, 0.9.1 -> 0.10.0, on one
   common divisor of their lengths when rows do not overlap: one 1,001 m row
   among 1,000 m rows used to multiply the rows a thousandfold. Built-in
   summaries (`mean`, `sum`, `min`, `max`, `first`, `last`, `count`, `size`) are
-  computed from the rows, with pandas' own summation order, so results are
-  unchanged.
+  computed from the rows, with pandas' own summation order, and named summary
+  functions are called once per segment with its values (one per grid cell),
+  so results are unchanged.
+- `interval_merge` no longer stretches both inputs onto the common grid and
+  joins the cells: a native call finds where left rows meet right rows, and
+  the summaries are computed from those pieces. 20,000 left rows against
+  100,000 right rows on a 20 m grid: about 4.4 s and 66 MiB -> 0.37 s and
+  15 MiB (with the corrected output above). Overlapping left rows, right
+  rows kept apart by split columns, and other summaries still use the grid.
 - The merge keeps only the group order once groups are known, and reads row
   positions through it instead of copying them.
 - The extension is built with link-time optimisation (1.7 MB -> 1.1 MB).
