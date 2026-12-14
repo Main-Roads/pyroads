@@ -556,3 +556,148 @@ pub(crate) fn check_measure<'py>(
     py.detach(|| with_threads(n_threads, run).and_then(|result| result))
         .map_err(value_error)
 }
+
+// ---------------------------------------------------------------------------
+// segment ids by discontinuity
+
+/// Compare measures with NaN after every number, as `sort_values` does.
+fn nan_last(left: f64, right: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.is_nan(), right.is_nan()) {
+        (false, false) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
+struct SegmentIds {
+    /// Segment ids in sorted row order.
+    ids: Vec<u64>,
+    /// Sorted row order; empty when the rows were already sorted.
+    order: Vec<i64>,
+}
+
+fn run_segment_ids(
+    columns: &[Column],
+    n_keys: usize,
+    with_true: bool,
+) -> Result<SegmentIds, String> {
+    let slk_from = encode::as_f64(&columns[n_keys])?;
+    let slk_to = encode::as_f64(&columns[n_keys + 1])?;
+    let true_measures = if with_true {
+        Some((
+            encode::as_f64(&columns[n_keys + 2])?,
+            encode::as_f64(&columns[n_keys + 3])?,
+        ))
+    } else {
+        None
+    };
+    let measure: &[f64] = match &true_measures {
+        Some((from, _)) => from,
+        None => &slk_from,
+    };
+    let rows = measure.len();
+    let keys: Vec<Vec<&Column>> = columns[..n_keys]
+        .iter()
+        .map(|column| vec![column])
+        .collect();
+    let ranks = key_ranks(&keys)?;
+    let mut missing = vec![false; rows];
+    for ranks in &ranks {
+        for (missing, &code) in missing.iter_mut().zip(&ranks.parts[0]) {
+            *missing |= code == encode::NONE;
+        }
+    }
+    let codes: Vec<(&[u32], u32)> = ranks
+        .iter()
+        .map(|ranks| (ranks.parts[0].as_slice(), ranks.n))
+        .collect();
+    let (key, n_keys_seen) = if codes.is_empty() {
+        (vec![0; rows], 1)
+    } else {
+        encode::combine_ranks(&codes, MissingRank::Last)
+    };
+    drop(ranks);
+    let in_order = |a: usize, b: usize| {
+        key[a] < key[b] || (key[a] == key[b] && nan_last(measure[a], measure[b]).is_le())
+    };
+    let sorted = (1..rows).all(|row| in_order(row - 1, row));
+    let order: Vec<usize> = if sorted {
+        Vec::new()
+    } else {
+        let mut buckets = Buckets::new(&key, n_keys_seen as usize);
+        let mut groups: Vec<&mut [usize]> = Vec::with_capacity(buckets.len());
+        let mut rest = buckets.rows.as_mut_slice();
+        for window in buckets.offsets.windows(2) {
+            let (head, tail) = rest.split_at_mut(window[1] - window[0]);
+            groups.push(head);
+            rest = tail;
+        }
+        let sort = |rows: &mut [usize]| rows.sort_by(|&a, &b| nan_last(measure[a], measure[b]));
+        if rows >= PARALLEL_MIN_ITEMS {
+            use rayon::prelude::*;
+            groups.into_par_iter().for_each(sort);
+        } else {
+            groups.into_iter().for_each(sort);
+        }
+        buckets.rows
+    };
+    let at = |position: usize| if sorted { position } else { order[position] };
+    let mut ids = Vec::with_capacity(rows);
+    let mut id = 0_u64;
+    for position in 0..rows {
+        let row = at(position);
+        if position > 0 {
+            let previous = at(position - 1);
+            let rounded = crate::rounded_thousand;
+            let new_segment = key[row] != key[previous]
+                || missing[row]
+                || missing[previous]
+                || rounded(slk_to[previous]) != rounded(slk_from[row])
+                || true_measures
+                    .as_ref()
+                    .is_some_and(|(from, to)| rounded(to[previous]) != rounded(from[row]));
+            id += new_segment as u64;
+        }
+        ids.push(id);
+    }
+    Ok(SegmentIds {
+        ids,
+        order: order.into_iter().map(|row| row as i64).collect(),
+    })
+}
+
+type SegmentIdsResult = (Py<PyArray1<u64>>, Py<PyArray1<i64>>);
+
+/// `segment_by_categories_and_slk[_true]_discontinuities` in one call.
+/// `table` holds the keys, then SLK from/to, then (with `with_true`) true
+/// from/to. Rows are sorted by the keys (missing last, in sorted value
+/// order) and then by the true (or SLK) start, NaN last. Returns the segment
+/// ids in that order and the order itself, empty if the rows were sorted.
+#[pyfunction]
+#[pyo3(signature = (table, n_keys, with_true, n_threads = 0))]
+pub(crate) fn segment_ids_frame<'py>(
+    py: Python<'py>,
+    table: &Bound<'py, PyAny>,
+    n_keys: usize,
+    with_true: bool,
+    n_threads: usize,
+) -> PyResult<SegmentIdsResult> {
+    let columns = arrow_io::import_table(table)?;
+    if columns.len() != n_keys + if with_true { 4 } else { 2 } {
+        return Err(value_error(
+            "the table must hold the keys, then the measures",
+        ));
+    }
+    let result = py
+        .detach(|| {
+            with_threads(n_threads, || run_segment_ids(&columns, n_keys, with_true))
+                .and_then(|result| result)
+        })
+        .map_err(value_error)?;
+    Ok((
+        PyArray1::from_vec(py, result.ids).unbind(),
+        PyArray1::from_vec(py, result.order).unbind(),
+    ))
+}

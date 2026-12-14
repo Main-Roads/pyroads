@@ -28,12 +28,12 @@ def test_groups_follow_category_order():
 
 
 def test_polars_cross_sections_keep_key_types_and_give_row_positions():
+    # Polars categories sort by value, as Polars sorts them (and as 0.9.1 did).
     frame = pl.from_pandas(_lanes(["B", "B", "A", "A"])).with_columns(pl.col("road").cast(pl.Categorical))
     result = segmenter.cross_sections(frame, ["road"], ["xsp"], *MEASURES)
-    road = pd.Categorical(["B", "B", "A", "A"], categories=["B", "A"])
-    expected = segmenter.cross_sections(_lanes(road), ["road"], ["xsp"], *MEASURES)
+    expected = segmenter.cross_sections(_lanes(["B", "B", "A", "A"]), ["road"], ["xsp"], *MEASURES)
     assert result.schema["road"] == pl.Categorical
-    assert result["road"].cast(pl.String).to_list() == expected["road"].astype(str).tolist()
+    assert result["road"].cast(pl.String).to_list() == expected["road"].tolist()
     assert result["original_index"].to_list() == expected["original_index"].tolist()
 
 

@@ -1,74 +1,89 @@
 
 
 
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 import pandas
 import numpy as np
 
 from pyroads._backend import native
+from . import _native_frames as frames
 
 CATEGORY_COLUMN_NAME = "seg.ctg"
 
 
-class _SortedRows:
-    """Rows of ``data`` in the order of ``data.sort_values(by=[*categories, measure])``.
+def _segment_ids(
+    data: Any,
+    categories: List[str],
+    measure_slk: Tuple[str, str],
+    measure_true: Optional[Tuple[str, str]],
+) -> Any:
+    """Segment ids of ``data`` sorted by ``categories`` then the true (or SLK) start.
 
-    Provides the sorted index, measure columns as float arrays, and a mask of
-    rows where any category differs from the previous row (missing values
-    never match, as with ``DataFrame.ne``).
+    pandas input gives a Series in that sorted order, labelled by ``data``'s
+    index; Polars input gives a Series in input row order.
     """
-
-    def __init__(self, data: Any, categories: List[str], measure: str):
-        self.order: Any = None
-        sorted_codes = self._sorted_codes(data, categories, measure)
-        if sorted_codes is None:
-            # Unusual inputs (no categories, unorderable values, missing
-            # measures) keep using pandas.
-            data = data.sort_values(by=[*categories, measure])
-            self.index = data.index
-            self._data = data
-            category_values = data[categories]
-            self.boundaries = category_values.ne(category_values.shift()).any(axis=1).to_numpy(copy=True)
-            return
-        self._data = data
-        self.index = data.index if self.order is None else data.index[self.order]
-        boundaries = np.zeros(len(data), dtype=bool)
-        for codes in sorted_codes:
-            boundaries[1:] |= (codes[1:] != codes[:-1]) | (codes[1:] < 0) | (codes[:-1] < 0)
-        self.boundaries = boundaries
-
-    def _sorted_codes(self, data: Any, categories: List[str], measure: str) -> Any:
-        if not categories:
-            return None
+    kind = frames.kind_of(data)
+    measures = [*measure_slk, *(measure_true or ())]
+    keys = None
+    if categories and all(frames.is_numeric(data, name) for name in measures):
         try:
-            measure_values = data[measure].to_numpy(dtype=np.float64)
-            codes = [pandas.factorize(data[category], sort=True)[0] for category in categories]
-        except (TypeError, ValueError):
-            return None
-        if np.isnan(measure_values).any():
-            return None
-        # One integer key ordered like the category columns; missing values sort last.
-        category_key = np.zeros(len(data), dtype=np.int64)
-        for code in codes:
-            cardinality = int(code.max(initial=-1)) + 2
-            if int(category_key.max(initial=0)) + 1 > np.iinfo(np.int64).max // cardinality:
-                category_key = np.unique(category_key, return_inverse=True)[1].astype(np.int64)
-            category_key = category_key * cardinality + np.where(code < 0, cardinality - 1, code)
-        previous_key, next_key = category_key[:-1], category_key[1:]
-        out_of_order = (previous_key > next_key) | (
-            (previous_key == next_key) & (measure_values[:-1] > measure_values[1:])
+            keys = frames.key_columns(kind, [data], categories, strict=True)[0]
+        except TypeError:
+            keys = None
+    if keys is None:
+        return _segment_ids_by_sorting(data, kind, categories, measure_slk, measure_true)
+    table = frames.table(kind, [*keys, *frames.measure_columns(kind, data, measures)])
+    ids, order = native.segment_ids_frame(table, len(keys), measure_true is not None)
+    if kind == "pandas":
+        return pandas.Series(ids, index=data.index if len(order) == 0 else data.index[order])
+    import polars as pl
+
+    if len(order):
+        ids_by_row = np.empty_like(ids)
+        ids_by_row[order] = ids
+        ids = ids_by_row
+    return pl.Series("", ids, dtype=pl.UInt64)
+
+
+def _segment_ids_by_sorting(
+    data: Any,
+    kind: str,
+    categories: List[str],
+    measure_slk: Tuple[str, str],
+    measure_true: Optional[Tuple[str, str]],
+) -> Any:
+    """Unusual inputs (no categories, values pandas cannot sort, non-numeric
+    measures) are sorted by pandas, as before."""
+    if kind == "polars":
+        import polars as pl
+        from pyroads._dataframe import _to_pandas
+
+        result = _segment_ids_by_sorting(_to_pandas(data), "pandas", categories, measure_slk, measure_true)
+        return pl.Series("", result.sort_index().to_numpy(), dtype=pl.UInt64)
+    measure_from = (measure_true or measure_slk)[0]
+    data = data.sort_values(by=[*categories, measure_from])
+    category_values = data[categories]
+    boundaries = category_values.ne(category_values.shift()).any(axis=1).to_numpy(copy=True)
+    if len(boundaries) == 0:
+        return pandas.Series(dtype="u8", index=data.index)
+    boundaries[0] = True
+
+    def column(name: str) -> np.ndarray:
+        return np.ascontiguousarray(data[name].to_numpy(dtype=np.float64))
+
+    if measure_true is None:
+        segment_ids = native.segment_ids_by_discontinuity(
+            np.ascontiguousarray(boundaries, dtype=np.uint8), column(measure_slk[0]), column(measure_slk[1])
         )
-        if out_of_order.any():
-            self.order = np.asarray(native.order_by_key_and_measure(
-                np.ascontiguousarray(category_key), np.ascontiguousarray(measure_values)
-            ))
-            codes = [code[self.order] for code in codes]
-        return codes
-
-    def column(self, name: str) -> np.ndarray:
-        values = self._data[name].to_numpy(dtype=np.float64)
-        return values if self.order is None else values[self.order]
-
+    else:
+        segment_ids = native.segment_ids_by_true_discontinuity(
+            np.ascontiguousarray(boundaries, dtype=np.uint8),
+            column(measure_slk[0]),
+            column(measure_slk[1]),
+            column(measure_true[0]),
+            column(measure_true[1]),
+        )
+    return pandas.Series(segment_ids.astype("u8"), index=data.index)
 
 
 def segment_by_categories_and_slk_discontinuities(
@@ -100,7 +115,8 @@ def segment_by_categories_and_slk_discontinuities(
         pandas.Series: A series of integers which label the segment_id of each row.
         A series with an index that is compatible
         with the input `data` such that it can be easily joined or assigned to the original dataframe.
-        See example below for suggested usage.
+        See example below for suggested usage. For a Polars `data`, a Polars
+        Series in the row order of `data`.
         
 
     Example:
@@ -115,20 +131,7 @@ def segment_by_categories_and_slk_discontinuities(
     ```
     """
     
-    measure_from, measure_to = measure_slk
-    rows = _SortedRows(data, categories, measure_from)
-    boundaries = rows.boundaries
-    if len(boundaries) == 0:
-        return pandas.Series(dtype="u8", index=rows.index)
-    boundaries[0] = True
-    slk_from = rows.column(measure_from)
-    slk_to = rows.column(measure_to)
-    segment_ids = native.segment_ids_by_discontinuity(
-        np.ascontiguousarray(boundaries, dtype=np.uint8),
-        np.ascontiguousarray(slk_from),
-        np.ascontiguousarray(slk_to),
-    )
-    return pandas.Series(segment_ids.astype("u8"), index=rows.index)
+    return _segment_ids(data, categories, measure_slk, None)
 
 def segment_by_categories_and_slk_true_discontinuities(
         data:Any,
@@ -161,7 +164,8 @@ def segment_by_categories_and_slk_true_discontinuities(
         pandas.Series: A series of integers which label the segment_id of each row.
         A series with an index that is compatible
         with the input `data` such that it can be easily joined or assigned to the original dataframe.
-        See example below for suggested usage.
+        See example below for suggested usage. For a Polars `data`, a Polars
+        Series in the row order of `data`.
         
 
     Example:
@@ -177,28 +181,7 @@ def segment_by_categories_and_slk_true_discontinuities(
 
     """
     
-    measure_slk_from, measure_slk_to = measure_slk
-    measure_true_from, measure_true_to = measure_true
-
-    rows = _SortedRows(data, categories, measure_true_from)
-    category_boundaries = rows.boundaries
-    if len(category_boundaries) == 0:
-        return pandas.Series(dtype="u8", index=rows.index)
-    category_boundaries[0] = True
-    slk_from = rows.column(measure_slk_from)
-    slk_to = rows.column(measure_slk_to)
-    true_from = rows.column(measure_true_from)
-    true_to = rows.column(measure_true_to)
-
-    segment_ids = native.segment_ids_by_true_discontinuity(
-        np.ascontiguousarray(category_boundaries, dtype=np.uint8),
-        np.ascontiguousarray(slk_from),
-        np.ascontiguousarray(slk_to),
-        np.ascontiguousarray(true_from),
-        np.ascontiguousarray(true_to),
-    )
-
-    return pandas.Series(segment_ids.astype("u8"), index=rows.index)
+    return _segment_ids(data, categories, measure_slk, measure_true)
 
 
 
