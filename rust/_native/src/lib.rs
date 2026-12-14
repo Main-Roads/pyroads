@@ -31,33 +31,33 @@ where
     }
 }
 
-fn longest_overlap_positions_impl(
-    output_from: &[f64],
-    output_to: &[f64],
-    source_from: &[f64],
-    source_to: &[f64],
-) -> Vec<i64> {
-    let mut positions = vec![-1_i64; output_from.len()];
+fn longest_overlap_positions<'a>(
+    output_from: &'a [f64],
+    output_to: &'a [f64],
+    source_from: &'a [f64],
+    source_to: &'a [f64],
+    count: usize,
+    row: impl Fn(usize) -> usize + 'a,
+) -> impl Iterator<Item = i64> + 'a {
     let mut source_start = 0;
-    for output_index in 0..output_from.len() {
-        while source_start < source_from.len()
-            && source_to[source_start] <= output_from[output_index]
-        {
+    output_from.iter().zip(output_to).map(move |(&from, &to)| {
+        while source_start < count && source_to[row(source_start)] <= from {
             source_start += 1;
         }
         let mut candidate = source_start;
         let mut best_overlap = 0.0;
-        while candidate < source_from.len() && source_from[candidate] < output_to[output_index] {
-            let overlap = output_to[output_index].min(source_to[candidate])
-                - output_from[output_index].max(source_from[candidate]);
+        let mut position = -1;
+        while candidate < count && source_from[row(candidate)] < to {
+            let source = row(candidate);
+            let overlap = to.min(source_to[source]) - from.max(source_from[source]);
             if overlap > best_overlap {
                 best_overlap = overlap;
-                positions[output_index] = candidate as i64;
+                position = source as i64;
             }
             candidate += 1;
         }
-    }
-    positions
+        position
+    })
 }
 
 /// Longest-overlap search for many groups in one call. Group `g` matches
@@ -110,18 +110,16 @@ fn longest_overlap_positions_grouped<'py>(
             let work = |(group, chunk): (usize, &mut [i64])| {
                 let (start, end) = (output_offsets[group], output_offsets[group + 1]);
                 let (source_start, source_end) = (source_starts[group], source_ends[group]);
-                let found = longest_overlap_positions_impl(
+                let found = longest_overlap_positions(
                     &output_from[start..end],
                     &output_to[start..end],
-                    &source_from[source_start..source_end],
-                    &source_to[source_start..source_end],
+                    source_from,
+                    source_to,
+                    source_end - source_start,
+                    |i| source_start + i,
                 );
                 for (slot, position) in chunk.iter_mut().zip(found) {
-                    *slot = if position < 0 {
-                        -1
-                    } else {
-                        position + source_start as i64
-                    };
+                    *slot = position;
                 }
             };
             if groups > 1 && output_from.len() >= PARALLEL_MIN_ITEMS {

@@ -67,7 +67,7 @@ parity. Bisection borrows ordered Float64 variables and gathers other
 variables only when a split is needed.
 
 Overlay writes directly to the result columns, and maximum-length splitting
-sizes those columns before expanding segments in batches. Segmentation ranks
+sizes those columns before writing each segment in place. Segmentation ranks
 single-dictionary categories in their declared order without hashing every
 row, and skips parallel key preparation for small frames. Pandas-only
 reshape calls no longer load Polars to detect the input type.
