@@ -1,6 +1,10 @@
 from typing import Any, List, Tuple
 import pandas
 import numpy as np
+
+from pyroads._backend import native
+from pyroads._dataframe import supports_pandas_and_polars
+from . import _native_frames as frames
 from .by_category import segment_by_categories_and_slk_true_discontinuities
 from ._kernels import longest_overlap_positions_grouped
 from .linspace_steps import linspace_steps_flat
@@ -12,7 +16,7 @@ def split_rows_by_category_to_max_segment_length(
     categories:List[str],
     max_segment_length:float,
     min_segment_length:float=0,
-) -> pandas.DataFrame:
+) -> Any:
     """
     Split rows by category, then into segments of even length.
     The SLK of each segment will be at integer multiples of `max_segment_length`.
@@ -29,7 +33,9 @@ def split_rows_by_category_to_max_segment_length(
         max_segment_length (float):           This is the target segment length. May not be achieved at the segment ends. Segments will be made at integer multiples of this value.
         min_segment_length (float, optional): Segments shorter than this will be merged with adjacent segments. Only happens to the first and last observation in each segment id. Default is Zero.
     Returns:
-        pandas.DataFrame: 
+        pandas.DataFrame: indexed by (*categories, segment_index). For a Polars
+        `data`, a Polars DataFrame with those levels as its first columns; value
+        columns of rows that overlap no input row are null.
     """
 
     # check none of the slk columns are the same as true columns
@@ -39,7 +45,72 @@ def split_rows_by_category_to_max_segment_length(
             f"Found {set(measure_slk) & set(measure_true)} in common."
             f" If you do not have true distance columns then you should duplicate the slk columns with new names before calling this function.")
 
-    
+    kind = frames.kind_of(data)
+    keys = None
+    if categories and all(frames.is_numeric(data, name) for name in (*measure_slk, *measure_true)):
+        try:
+            keys = frames.key_columns(kind, [data], categories, strict=True)[0]
+        except TypeError:
+            keys = None
+    if keys is None or (kind == "pandas" and not data.index.is_unique):
+        return _split_by_pandas(data, measure_slk, measure_true, categories, max_segment_length, min_segment_length)
+
+    measures = frames.measure_columns(kind, data, [*measure_slk, *measure_true])
+    segment_row, segment_id, counts, slk_from, slk_to, true_from, true_to, source = native.max_length_frame(
+        frames.table(kind, [*keys, *measures]), len(keys), float(max_segment_length), float(min_segment_length)
+    )
+    index_columns = {*categories, *measure_slk, *measure_true}
+    value_columns = [column for column in frames.column_names(data) if column not in index_columns]
+
+    if kind == "polars":
+        import polars as pl
+
+        rows = np.repeat(segment_row, counts)
+        columns: dict[str, Any] = {category: data[category].gather(rows) for category in categories}
+        columns["segment_index"] = np.repeat(segment_id.astype(np.int64), counts)
+        columns[measure_slk[0]] = slk_from
+        columns[measure_slk[1]] = slk_to
+        columns[measure_true[0]] = true_from
+        columns[measure_true[1]] = true_to
+        result = pl.DataFrame(columns)
+        if value_columns:
+            positions = pl.Series(source).replace(-1, None)
+            result = result.hstack(data.select(pl.col(value_columns).gather(positions)))
+        return result
+
+    # Index levels go through Python scalars, as earlier versions did. The
+    # index is built per segment and repeated, which gives the same levels.
+    used = counts > 0
+    index_levels = [np.asarray(data[category].iloc[segment_row[used]].tolist()) for category in categories]
+    index_levels.append(np.asarray(segment_id[used].tolist()))
+    index = pandas.MultiIndex.from_arrays(arrays=index_levels, names=[*categories, "segment_index"])
+    result = pandas.DataFrame(
+        np.column_stack([slk_from, slk_to, true_from, true_to]),
+        index=index.repeat(counts[used]),
+        columns=pandas.Index([*measure_slk, *measure_true]),
+    )
+    if not value_columns:
+        return result
+    # Rows that overlap no input row (-1) get missing values, as a left join would give.
+    values = data[value_columns].set_axis(pandas.RangeIndex(len(data))).reindex(source)
+    return pandas.concat([result, values.set_axis(result.index)], axis=1)
+
+
+def _split_by_pandas(
+    data: Any,
+    measure_slk: Tuple[str, str],
+    measure_true: Tuple[str, str],
+    categories: List[str],
+    max_segment_length: float,
+    min_segment_length: float = 0,
+) -> Any:
+    """The pandas implementation, kept for inputs the native call does not
+    take: no categories, values pandas cannot sort, non-numeric measures, a
+    duplicated index."""
+    if not isinstance(data, pandas.DataFrame):
+        return _split_by_pandas_polars(
+            data, measure_slk, measure_true, categories, max_segment_length, min_segment_length
+        )
     # segment_index is like the "network_element" field in the imaginary geometry table
     segment_index    = segment_by_categories_and_slk_true_discontinuities(
         data         = data,
@@ -170,6 +241,12 @@ def split_rows_by_category_to_max_segment_length(
 
     return result
 
+
+
+_split_by_pandas_polars = supports_pandas_and_polars(
+    _split_by_pandas,
+    computed=lambda arguments: [*arguments["measure_slk"], *arguments["measure_true"]],
+)
 
 
 def _recombine_segmentation_index(
