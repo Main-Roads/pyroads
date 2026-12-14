@@ -189,6 +189,7 @@ type RunBounds = (Py<PyArray1<i64>>, Py<PyArray1<i64>>);
 /// Order by identifier and first cell. Overlapping runs need the full grid;
 /// otherwise split values only affect adjacency, never row order.
 #[pyfunction]
+#[pyo3(signature = (table, n_ids, starts, counts, step, n_threads = 0))]
 pub(crate) fn segment_runs<'py>(
     py: Python<'py>,
     table: &Bound<'py, PyAny>,
@@ -196,6 +197,7 @@ pub(crate) fn segment_runs<'py>(
     starts: PyReadonlyArray1<'py, f64>,
     counts: PyReadonlyArray1<'py, i64>,
     step: i64,
+    n_threads: usize,
 ) -> PyResult<Option<RunBounds>> {
     let keys = arrow_io::import_table(table)?;
     let starts = starts.as_slice()?;
@@ -251,7 +253,7 @@ pub(crate) fn segment_runs<'py>(
         Ok(Some((order.into_iter().map(|i| i as i64).collect(), heads)))
     };
     let result = py
-        .detach(|| with_threads(0, run).and_then(|r| r))
+        .detach(|| with_threads(n_threads, run).and_then(|r| r))
         .map_err(value_error)?;
     Ok(result.map(|(rows, heads)| {
         (
@@ -404,12 +406,14 @@ fn extrema_skip_virtual_cells() {
 }
 
 #[pyfunction]
+#[pyo3(signature = (values, counts, offsets, reducers, n_threads = 0))]
 pub(crate) fn repeated_reductions<'py>(
     py: Python<'py>,
     values: PyReadonlyArray1<'py, f64>,
     counts: PyReadonlyArray1<'py, i64>,
     offsets: PyReadonlyArray1<'py, i64>,
     reducers: Vec<String>,
+    n_threads: usize,
 ) -> PyResult<Vec<Py<PyArray1<f64>>>> {
     let values = values.as_slice()?;
     let counts = counts.as_slice()?;
@@ -426,7 +430,7 @@ pub(crate) fn repeated_reductions<'py>(
     }
     let out = py
         .detach(|| {
-            with_threads(0, || {
+            with_threads(n_threads, || {
                 reducers
                     .iter()
                     .map(|reducer| reduce_repeated(values, counts, &offsets, reducer))

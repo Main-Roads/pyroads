@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 import pyroads
-from pyroads import segmenter
+from pyroads import reshape, segmenter
 
 
 @pytest.fixture(autouse=True)
@@ -42,3 +42,15 @@ def test_results_do_not_depend_on_the_thread_count():
     pyroads.set_num_threads(None)
     many = segmenter.segment_by_categories_and_slk_discontinuities(data, ["road"], ("s", "e"), n_jobs=4)
     pd.testing.assert_series_equal(one, many)
+
+
+def test_reshape_thread_override_is_local():
+    pyroads.set_num_threads(2)
+    left = pd.DataFrame({"road": ["A"], "s": [0.0], "e": [2.0]})
+    right = pd.DataFrame({"road": ["A", "A"], "s": [0.0, 1.0], "e": [1.0, 2.0], "v": [1.0, 3.0]})
+    for function, args in [(reshape.get_segments, (right,)), (reshape.interval_merge, (left, right))]:
+        with pytest.raises(ValueError, match="n_jobs"):
+            function(*args, id_vars=["road"], start="s", end="e", n_jobs=0)
+        result = function(*args, id_vars=["road"], start="s", end="e", summarise={"v": "mean"}, n_jobs=1)
+        assert result["v_mean"].tolist() == [2.0]
+        assert pyroads.get_num_threads() == 2
