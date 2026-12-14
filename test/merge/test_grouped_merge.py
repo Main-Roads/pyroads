@@ -99,6 +99,31 @@ def test_unmatched_and_missing_keys_are_empty():
         assert result.loc[~unmatched, "value_0"].notna().any()
 
 
+def test_shuffled_matches_use_original_values_and_index_labels():
+    target = pd.DataFrame({"road": ["B", "A"], "slk_from": [0.0, 0.0], "slk_to": [3.0, 3.0]})
+    data = pd.DataFrame(
+        {
+            "road": ["B", None, "A", "B"],
+            "slk_from": [0.0, 0.0, 0.0, 1.0],
+            "slk_to": [1.0, 3.0, 3.0, 5.0],
+            "value": [5.0, 99.0, 8.0, 4.0],
+            "surface": ["SS", "ignored", "AC", "PM"],
+        },
+        index=[50, 1, 80, 20],
+    )
+    actions = [
+        Action("value", Aggregation.First(), "first"),
+        Action("value", Aggregation.IndexOfMax(), "label"),
+        Action("value", Aggregation.SumProportionOfData(), "weighted"),
+        Action("surface", Aggregation.KeepLongest(), "longest"),
+    ]
+    result = on_slk_intervals(target, data, ["road"], actions, FROM_TO)
+    assert result["first"].tolist() == [4.0, 8.0]
+    assert result["label"].tolist() == [50, 80]
+    assert result["weighted"].tolist() == [7.0, 8.0]
+    assert result["longest"].tolist() == ["PM", "AC"]
+
+
 def test_keep_longest_tie_goes_to_first_seen():
     target = pd.DataFrame({"road": ["A"], "slk_from": [0.0], "slk_to": [10.0]})
     data = pd.DataFrame(
