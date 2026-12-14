@@ -224,6 +224,24 @@ fn run_cross_sections(
     let buckets = Buckets::new(&groups, n_groups as usize);
     drop(groups);
     let total = buckets.rows.len();
+    if buckets.len() == 1 {
+        let (rows, _) = cross_section_group(
+            &buckets.rows,
+            &measures,
+            &ascending,
+            &descending,
+            normalised,
+        )?;
+        return Ok(Ok(CrossSectionOutput {
+            section: rows.section,
+            true_from: rows.true_from,
+            true_to: rows.true_to,
+            slk_from: rows.slk_from,
+            slk_to: rows.slk_to,
+            overlap: rows.overlap,
+            rows: rows.source,
+        }));
+    }
     let measures_capacity = if normalised { buckets.len() } else { total };
     let mut output = CrossSectionOutput {
         section: Vec::with_capacity(total),
@@ -426,6 +444,11 @@ fn run_overlay(
     let buckets = Buckets::new(&groups, n_groups as usize);
     drop(groups);
     let total = buckets.rows.len();
+    if buckets.len() == 1 {
+        let rows = overlay_group(&buckets.rows, n_first, [&measures[0], &measures[1]]);
+        let key_row = vec![buckets.rows.first().copied().unwrap_or(0) as i64; rows.true_from.len()];
+        return Ok(Ok(OverlayOutput { rows, key_row }));
+    }
     let mut output = OverlayOutput {
         rows: OverlayRows {
             true_from: Vec::with_capacity(total),
@@ -443,6 +466,18 @@ fn run_overlay(
             let out = overlay_group(rows, n_first, [&measures[0], &measures[1]]);
             (out, rows.first().copied().unwrap_or(0) as i64)
         });
+        // When the last batch crosses capacity, grow to its exact size
+        // rather than doubling all seven large arrays.
+        if batch.end == buckets.len() {
+            let remaining = results.iter().map(|(rows, _)| rows.true_from.len()).sum();
+            output.rows.true_from.reserve_exact(remaining);
+            output.rows.true_to.reserve_exact(remaining);
+            output.rows.slk_from.reserve_exact(remaining);
+            output.rows.slk_to.reserve_exact(remaining);
+            output.rows.original_index.reserve_exact(remaining);
+            output.rows.additional_index.reserve_exact(remaining);
+            output.key_row.reserve_exact(remaining);
+        }
         for (rows, key_row) in results {
             output
                 .key_row
