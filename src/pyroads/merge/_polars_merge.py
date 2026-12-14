@@ -126,12 +126,12 @@ def _validate_polars_inputs(
             "`target` and `data`:\n" + "\n".join(missing_messages)
         )
 
-    if target_df.filter(pl.col(slk_from) == pl.col(slk_to)).height > 0:
+    if (target_df[slk_from] == target_df[slk_to]).any():
         raise ZeroLengthSegmentError(
             f"`target` dataframe has rows where {slk_from} == {slk_to}. "
             "The merge tool does not work with zero length segments."
         )
-    if data_df.filter(pl.col(slk_from) == pl.col(slk_to)).height > 0:
+    if (data_df[slk_from] == data_df[slk_to]).any():
         raise ZeroLengthSegmentError(
             f"`data` dataframe has rows where {slk_from} == {slk_to}. "
             "The merge tool does not work with zero length segments."
