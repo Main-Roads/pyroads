@@ -34,12 +34,13 @@ def segment_ids_by_iterative_bisection(
     Polars); otherwise the result is ``int64``.
     """
     kind = frames.kind_of(data)
+    n_threads = _threads.resolve(n_jobs)
     columns = [*measure, *variable_column_names]
     if cumulative_split_statistic not in (cumulative_p, cumulative_q) or not all(
         frames.is_numeric(data, name) for name in columns
     ):
         return _by_pandas(
-            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal
+            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal, n_threads
         )
     rows = native.homogeneous_rows(frames.table(kind, frames.measure_columns(kind, data, columns)))
     # pandas reductions, so the totals compare as they always have.
@@ -50,7 +51,7 @@ def segment_ids_by_iterative_bisection(
     split = not length_series.sum() <= max_allowed_length
     if split and not rows.supported:
         return _by_pandas(
-            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal
+            data, measure, variable_column_names, allowed_segment_length_range, cumulative_split_statistic, goal, n_threads
         )
     ids = rows.segment_ids(
         split,
@@ -58,7 +59,7 @@ def segment_ids_by_iterative_bisection(
         float(max_allowed_length),
         0 if cumulative_split_statistic is cumulative_p else 1,
         0 if goal == "min" else 1,
-        _threads.resolve(n_jobs),
+        n_threads,
     )
     kept = ids > 0
     if kind == "polars":
@@ -78,6 +79,7 @@ def _segment_ids_by_pandas(
     allowed_segment_length_range: Any,
     cumulative_split_statistic: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
     goal: Literal["min", "max"],
+    n_threads: int = 0,
 ) -> pd.Series:
     """The pandas implementation, for rows the native one does not take:
     non-numeric columns, measures with ties or non-finite lengths."""
@@ -134,6 +136,7 @@ def _segment_ids_by_pandas(
             float(max_allowed_length),
             0 if cumulative_split_statistic is cumulative_p else 1,
             0 if goal == "min" else 1,
+            n_threads,
         )
         boundaries = np.concatenate([[0], np.asarray(splits, dtype=np.int64), [row_count]])
         segment_id = np.repeat(np.arange(len(boundaries) - 1, dtype=np.int64), np.diff(boundaries)) + 1

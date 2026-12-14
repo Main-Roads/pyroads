@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 mod arrow_io;
 mod checks;
@@ -276,20 +277,29 @@ fn cumulative_p<'py>(
         right_sum[index] = sum;
         right_square_sum[index] = square_sum;
     }
-    let result: Vec<f64> = collect_indexed(n, n >= PARALLEL_MIN_ELEMENTS, |index| {
-        let left_n = (index + 1) as f64;
-        let right_n = (n - index) as f64;
-        let left = ((left_n * left_square_sum[index] / (left_sum[index] * left_sum[index]) - 1.0)
-            * left_n
-            / (left_n - 1.0))
-            .sqrt();
-        let right = ((right_n * right_square_sum[index] / (right_sum[index] * right_sum[index])
-            - 1.0)
-            * right_n
-            / (right_n - 1.0))
-            .sqrt();
-        (left + right) / 2.0
-    });
+    let result = py
+        .detach(|| {
+            with_threads(0, || {
+                collect_indexed(n, n >= PARALLEL_MIN_ELEMENTS, |index| {
+                    let left_n = (index + 1) as f64;
+                    let right_n = (n - index) as f64;
+                    let left = ((left_n * left_square_sum[index]
+                        / (left_sum[index] * left_sum[index])
+                        - 1.0)
+                        * left_n
+                        / (left_n - 1.0))
+                        .sqrt();
+                    let right = ((right_n * right_square_sum[index]
+                        / (right_sum[index] * right_sum[index])
+                        - 1.0)
+                        * right_n
+                        / (right_n - 1.0))
+                        .sqrt();
+                    (left + right) / 2.0
+                })
+            })
+        })
+        .map_err(segment::value_error)?;
     Ok(PyArray1::from_vec(py, result).unbind())
 }
 
@@ -327,13 +337,19 @@ fn cumulative_q<'py>(
     let total_sum: f64 = data.iter().sum();
     let total_square_sum: f64 = data.iter().map(|value| value * value).sum();
     let denominator = total_square_sum - total_sum * total_sum / data.len() as f64;
-    let result: Vec<f64> = collect_indexed(n, n >= PARALLEL_MIN_ELEMENTS, |index| {
-        let left_n = (index + 1) as f64;
-        let right_n = (n - index) as f64;
-        1.0 - ((left_square_sum[index] - left_sum[index] * left_sum[index] / left_n)
-            + (right_square_sum[index] - right_sum[index] * right_sum[index] / right_n))
-            / denominator
-    });
+    let result = py
+        .detach(|| {
+            with_threads(0, || {
+                collect_indexed(n, n >= PARALLEL_MIN_ELEMENTS, |index| {
+                    let left_n = (index + 1) as f64;
+                    let right_n = (n - index) as f64;
+                    1.0 - ((left_square_sum[index] - left_sum[index] * left_sum[index] / left_n)
+                        + (right_square_sum[index] - right_sum[index] * right_sum[index] / right_n))
+                        / denominator
+                })
+            })
+        })
+        .map_err(segment::value_error)?;
     Ok(PyArray1::from_vec(py, result).unbind())
 }
 
@@ -411,30 +427,33 @@ fn longest_overlap_positions_grouped<'py>(
 
     let mut positions = vec![-1_i64; output_from.len()];
     py.detach(|| {
-        let chunks = split_by_offsets(&mut positions, &output_offsets, 1);
-        let work = |(group, chunk): (usize, &mut [i64])| {
-            let (start, end) = (output_offsets[group], output_offsets[group + 1]);
-            let (source_start, source_end) = (source_starts[group], source_ends[group]);
-            let found = longest_overlap_positions_impl(
-                &output_from[start..end],
-                &output_to[start..end],
-                &source_from[source_start..source_end],
-                &source_to[source_start..source_end],
-            );
-            for (slot, position) in chunk.iter_mut().zip(found) {
-                *slot = if position < 0 {
-                    -1
-                } else {
-                    position + source_start as i64
-                };
+        with_threads(0, || {
+            let chunks = split_by_offsets(&mut positions, &output_offsets, 1);
+            let work = |(group, chunk): (usize, &mut [i64])| {
+                let (start, end) = (output_offsets[group], output_offsets[group + 1]);
+                let (source_start, source_end) = (source_starts[group], source_ends[group]);
+                let found = longest_overlap_positions_impl(
+                    &output_from[start..end],
+                    &output_to[start..end],
+                    &source_from[source_start..source_end],
+                    &source_to[source_start..source_end],
+                );
+                for (slot, position) in chunk.iter_mut().zip(found) {
+                    *slot = if position < 0 {
+                        -1
+                    } else {
+                        position + source_start as i64
+                    };
+                }
+            };
+            if groups > 1 && output_from.len() >= PARALLEL_MIN_ITEMS {
+                chunks.into_par_iter().enumerate().for_each(work);
+            } else {
+                chunks.into_iter().enumerate().for_each(work);
             }
-        };
-        if groups > 1 && output_from.len() >= PARALLEL_MIN_ITEMS {
-            chunks.into_par_iter().enumerate().for_each(work);
-        } else {
-            chunks.into_iter().enumerate().for_each(work);
-        }
-    });
+        })
+    })
+    .map_err(segment::value_error)?;
     Ok(PyArray1::from_vec(py, positions).unbind())
 }
 
@@ -1462,7 +1481,10 @@ fn group_ids<'py>(
         ));
     }
     let (target_ids, data_ids, _) = py
-        .detach(|| encode::group_ids(&target, &data, nan_key_is_missing))
+        .detach(|| {
+            with_threads(0, || encode::group_ids(&target, &data, nan_key_is_missing))
+                .and_then(|ids| ids)
+        })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     Ok((
         PyArray1::from_vec(py, target_ids).unbind(),
@@ -1625,14 +1647,29 @@ fn sized_pool(n_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     Ok(pool)
 }
 
-/// The number of threads in the global pool.
+static DEFAULT_THREADS: AtomicUsize = AtomicUsize::new(0);
+
 #[pyfunction]
-fn global_num_threads() -> usize {
-    rayon::current_num_threads()
+fn set_default_threads(n_threads: usize) {
+    DEFAULT_THREADS.store(n_threads, AtomicOrdering::Relaxed);
 }
 
-/// Run `f` on `n_threads` workers; 0 (or the global pool's width) uses the global pool.
+/// The effective width of the default pool.
+#[pyfunction]
+fn global_num_threads() -> usize {
+    match DEFAULT_THREADS.load(AtomicOrdering::Relaxed) {
+        0 => rayon::current_num_threads(),
+        width => width,
+    }
+}
+
+/// A zero width inherits the process default, including for internal fallback kernels.
 fn with_threads<R: Send>(n_threads: usize, f: impl FnOnce() -> R + Send) -> Result<R, String> {
+    let n_threads = if n_threads == 0 {
+        DEFAULT_THREADS.load(AtomicOrdering::Relaxed)
+    } else {
+        n_threads
+    };
     if n_threads == 0 || n_threads == rayon::current_num_threads() {
         return Ok(f());
     }
@@ -1807,20 +1844,25 @@ fn linspace_steps_batch<'py>(
             emit,
         )
     };
-    let (values, offsets) = py.detach(|| {
-        let counts: Vec<usize> = collect_indexed(count, count >= PARALLEL_MIN_ITEMS, |index| {
-            let mut steps = 0;
-            row(index, &mut |_| steps += 1);
-            steps
-        });
-        fill_rows(&counts, |index, slice: &mut [f64]| {
-            let mut position = 0;
-            row(index, &mut |value| {
-                slice[position] = value;
-                position += 1;
-            });
+    let (values, offsets) = py
+        .detach(|| {
+            with_threads(0, || {
+                let counts: Vec<usize> =
+                    collect_indexed(count, count >= PARALLEL_MIN_ITEMS, |index| {
+                        let mut steps = 0;
+                        row(index, &mut |_| steps += 1);
+                        steps
+                    });
+                fill_rows(&counts, |index, slice: &mut [f64]| {
+                    let mut position = 0;
+                    row(index, &mut |value| {
+                        slice[position] = value;
+                        position += 1;
+                    });
+                })
+            })
         })
-    });
+        .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, values).unbind(),
         PyArray1::from_vec(py, offsets).unbind(),
@@ -1881,21 +1923,25 @@ fn fixed_segment_boundaries_batch<'py>(
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
     check_fixed_segment_input(measure_from, measure_to, segment_length)?;
-    let (values, offsets) = py.detach(|| {
-        let counts: Vec<usize> = measure_from
-            .iter()
-            .zip(measure_to)
-            .map(|(&start, &end)| fixed_segment_count(start, end, segment_length) + 1)
-            .collect();
-        fill_rows(&counts, |row, boundaries: &mut [f64]| {
-            let start = measure_from[row];
-            let last = boundaries.len() - 1;
-            for (part, boundary) in boundaries[..last].iter_mut().enumerate() {
-                *boundary = start + part as f64 * segment_length;
-            }
-            boundaries[last] = measure_to[row];
+    let (values, offsets) = py
+        .detach(|| {
+            with_threads(0, || {
+                let counts: Vec<usize> = measure_from
+                    .iter()
+                    .zip(measure_to)
+                    .map(|(&start, &end)| fixed_segment_count(start, end, segment_length) + 1)
+                    .collect();
+                fill_rows(&counts, |row, boundaries: &mut [f64]| {
+                    let start = measure_from[row];
+                    let last = boundaries.len() - 1;
+                    for (part, boundary) in boundaries[..last].iter_mut().enumerate() {
+                        *boundary = start + part as f64 * segment_length;
+                    }
+                    boundaries[last] = measure_to[row];
+                })
+            })
         })
-    });
+        .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, values).unbind(),
         PyArray1::from_vec(py, offsets).unbind(),
@@ -1912,22 +1958,26 @@ fn fixed_segment_rows<'py>(
     let measure_from = measure_from.as_slice()?;
     let measure_to = measure_to.as_slice()?;
     check_fixed_segment_input(measure_from, measure_to, segment_length)?;
-    let (source_indices, part_indices) = py.detach(|| {
-        let counts: Vec<usize> = measure_from
-            .iter()
-            .zip(measure_to)
-            .map(|(&start, &end)| fixed_segment_count(start, end, segment_length))
-            .collect();
-        let (source_indices, _) = fill_rows(&counts, |row, sources: &mut [i64]| {
-            sources.fill(row as i64);
-        });
-        let (part_indices, _) = fill_rows(&counts, |_, parts: &mut [i64]| {
-            for (part, value) in parts.iter_mut().enumerate() {
-                *value = part as i64;
-            }
-        });
-        (source_indices, part_indices)
-    });
+    let (source_indices, part_indices) = py
+        .detach(|| {
+            with_threads(0, || {
+                let counts: Vec<usize> = measure_from
+                    .iter()
+                    .zip(measure_to)
+                    .map(|(&start, &end)| fixed_segment_count(start, end, segment_length))
+                    .collect();
+                let (source_indices, _) = fill_rows(&counts, |row, sources: &mut [i64]| {
+                    sources.fill(row as i64);
+                });
+                let (part_indices, _) = fill_rows(&counts, |_, parts: &mut [i64]| {
+                    for (part, value) in parts.iter_mut().enumerate() {
+                        *value = part as i64;
+                    }
+                });
+                (source_indices, part_indices)
+            })
+        })
+        .map_err(segment::value_error)?;
     Ok((
         PyArray1::from_vec(py, source_indices).unbind(),
         PyArray1::from_vec(py, part_indices).unbind(),
@@ -2200,6 +2250,7 @@ impl HomogeneousSplitter<'_> {
 /// bisected first; parts longer than the maximum are then bisected again.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (variables, lengths, length_units, minimum_segment_length, maximum_segment_length, statistic, goal, n_threads=0))]
 fn homogeneous_splits<'py>(
     py: Python<'py>,
     variables: PyReadonlyArray2<'py, f64>,
@@ -2209,6 +2260,7 @@ fn homogeneous_splits<'py>(
     maximum_segment_length: f64,
     statistic: i64,
     goal: i64,
+    n_threads: usize,
 ) -> PyResult<Py<PyArray1<i64>>> {
     let shape = variables.shape().to_vec();
     let splitter = HomogeneousSplitter {
@@ -2226,12 +2278,16 @@ fn homogeneous_splits<'py>(
             "invalid homogeneous segmentation input shapes",
         ));
     }
-    let splits = py.detach(|| {
-        let mut splits = Vec::new();
-        splitter.split(0, n_values, &mut splits);
-        splits.sort_unstable();
-        splits.into_iter().map(|position| position as i64).collect()
-    });
+    let splits = py
+        .detach(|| {
+            with_threads(n_threads, || {
+                let mut splits = Vec::new();
+                splitter.split(0, n_values, &mut splits);
+                splits.sort_unstable();
+                splits.into_iter().map(|position| position as i64).collect()
+            })
+        })
+        .map_err(segment::value_error)?;
     Ok(PyArray1::from_vec(py, splits).unbind())
 }
 
@@ -2359,6 +2415,7 @@ fn segment_ids_by_true_discontinuity<'py>(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
     m.add_function(wrap_pyfunction!(global_num_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(set_default_threads, m)?)?;
     m.add_function(wrap_pyfunction!(segment::cross_sections_frame, m)?)?;
     m.add_function(wrap_pyfunction!(segment::overlay_frames, m)?)?;
     m.add_function(wrap_pyfunction!(segment::check_measure, m)?)?;
@@ -2398,6 +2455,12 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &sized_pool(3).unwrap()));
         assert_eq!(with_threads(2, rayon::current_num_threads).unwrap(), 2);
         assert_eq!(with_threads(0, || 7).unwrap(), 7);
+        set_default_threads(2);
+        let inherited = with_threads(0, rayon::current_num_threads);
+        let overridden = with_threads(1, rayon::current_num_threads);
+        set_default_threads(0);
+        assert_eq!(inherited.unwrap(), 2);
+        assert_eq!(overridden.unwrap(), 1);
     }
 
     struct Owned {

@@ -7,9 +7,6 @@ from typing import Optional
 
 from pyroads._backend import native
 
-# 0 means the global pool: RAYON_NUM_THREADS, or the number of CPUs.
-_default = 0
-
 
 def _checked(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, numbers.Integral) or int(value) < 1:
@@ -23,15 +20,14 @@ def set_num_threads(n: Optional[int]) -> None:
     ``None`` restores the default: ``RAYON_NUM_THREADS``, or the number of
     CPUs. An ``n_jobs=`` argument still overrides it for one call.
     """
-    global _default
-    _default = 0 if n is None else _checked(n, "n")
+    native.set_default_threads(0 if n is None else _checked(n, "n"))
 
 
 def get_num_threads() -> int:
     """The number of threads native work runs on by default."""
-    return _default or native.global_num_threads()
+    return native.global_num_threads()
 
 
 def resolve(n_jobs: Optional[int]) -> int:
-    """The thread count to pass to a native call (0 for the global pool)."""
-    return _default if n_jobs is None else _checked(n_jobs, "n_jobs")
+    """The thread count to pass to a native call (0 inherits the native default)."""
+    return 0 if n_jobs is None else _checked(n_jobs, "n_jobs")
