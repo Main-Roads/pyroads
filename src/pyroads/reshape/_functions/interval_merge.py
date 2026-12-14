@@ -1,9 +1,14 @@
-from typing import Any
+from typing import Any, Dict, List, Optional
 
-from .get_segments import get_segments
+from .get_segments import _HELPER_COLUMNS, _reducible, _runs, _summarised, get_segments
 from .stretch import stretch
 from .as_metres import as_metres
+from ._rows import rows_with_two_values
+from pyroads._backend import native
+from pyroads.segmenter._util import _native_frames as frames
 import numpy as np
+import pandas as pd
+import pyarrow as pa
 
 
 def interval_merge(
@@ -146,26 +151,37 @@ def interval_merge(
 	for slk in slks:
 		left_copy['org_' + slk] = as_metres(left_copy[slk]) / 1000
 
-	#Stretch onto a grid of `gcd` metres, keeping positions in metres so that
-	#`get_segments` sees neighbouring cells as touching.
-	left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, as_km=False)
-	right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd, as_km=False)
-	
-	# Now that they have the same names, the mutual ID variables are the same as the parameter left_id_vars to the maximum mutual length of the id_vars
-	left_stretched = left_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in left_stretched.columns])
-	right_stretched = right_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in right_stretched.columns])
-	
-	# join by index
-	joined = left_stretched.join(right_stretched, how='left')
+	segment_ids = id_vars + ['org_' + i for i in slks] if use_ranges else id_vars
+	left_names = ([slk_dict[start_left]] if bool(start_left) else []) + ([slk_dict[start_true_left]] if bool(start_true_left) else [])
+	right_names = ([slk_dict[start_right]] if bool(start_right) else []) + ([slk_dict[start_true_right]] if bool(start_true_right) else [])
+	summarised_df = None
+	if bool(summarise) and int(gcd) > 0:
+		summarised_df = _summary_without_stretching(
+			left_copy, right_copy, id_vars, segment_ids, slk_dict, (start_left, start_true_left, end_left, end_true_left),
+			(start_right, start_true_right, end_right, end_true_right), left_names == right_names, int(gcd), use_ranges,
+			split_at, summarise, _validity_columns,
+		)
+	if summarised_df is None:
+		#Stretch onto a grid of `gcd` metres, keeping positions in metres so that
+		#`get_segments` sees neighbouring cells as touching.
+		left_stretched = stretch(left_copy, start=slk_dict[start_left], end=slk_dict[end_left], start_true=slk_dict[start_true_left], end_true=slk_dict[end_true_left], segment_size = gcd, as_km=False)
+		right_stretched = stretch(right_copy, start=slk_dict[start_right], end=slk_dict[end_right], start_true=slk_dict[start_true_right], end_true=slk_dict[end_true_right], segment_size = gcd, as_km=False)
 
-	if use_ranges:
-		id_vars = id_vars + ['org_' + i for i in slks]
-		joined = joined.reset_index()
-	else:
-		joined = joined[~joined.index.duplicated(keep='first')].reset_index()
+		# Now that they have the same names, the mutual ID variables are the same as the parameter left_id_vars to the maximum mutual length of the id_vars
+		left_stretched = left_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in left_stretched.columns])
+		right_stretched = right_stretched.set_index(id_vars + [col for col in ['SLK', 'true_SLK'] if col in right_stretched.columns])
 
-	summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=id_vars, split_at=split_at, summarise=summarise, _validity_columns=_validity_columns)
-	
+		# join by index
+		joined = left_stretched.join(right_stretched, how='left')
+
+		if use_ranges:
+			joined = joined.reset_index()
+		else:
+			joined = joined[~joined.index.duplicated(keep='first')].reset_index()
+
+		summarised_df = get_segments(joined, true_SLK='true_SLK' if 'true_SLK' in joined.columns else None, SLK='SLK' if 'SLK' in joined.columns else None, segment_size = int(gcd), id_vars=segment_ids, split_at=split_at, summarise=summarise, _validity_columns=_validity_columns)
+	id_vars = segment_ids
+
 	# Drop the duplicates of the SLK columns caused by `get_segments` if the original ranges are being used for the segments
 	if use_ranges:
 		summarised_df = summarised_df.drop(slks, axis=1)
@@ -181,3 +197,95 @@ def interval_merge(
 	summarised_df = summarised_df.reset_index(drop=True)
 	
 	return summarised_df
+
+
+_CELL_NAMES = {'START_SLK': 'SLK', 'START_TRUE': 'true_SLK'}
+
+
+def _summary_without_stretching(
+	left: pd.DataFrame,
+	right: pd.DataFrame,
+	id_vars: List[str],
+	segment_ids: List[str],
+	slk_dict: Dict[Any, Any],
+	left_measures: tuple,
+	right_measures: tuple,
+	same_measures: bool,
+	step: int,
+	use_ranges: bool,
+	split_at: List[str],
+	summarise: Any,
+	validity: Optional[Dict[str, str]],
+) -> Optional[pd.DataFrame]:
+	"""What `get_segments` gives for the stretched and joined rows, from the
+	pieces where left rows meet right rows, without stretching. Returns None
+	for inputs that need the stretched rows (see `_runs`)."""
+	starts = [slk_dict[name] for name in left_measures[:2] if bool(name)]
+	ends = [slk_dict[name] for name in left_measures[2:] if bool(name)]
+	right_starts = [slk_dict[name] for name in right_measures[:2] if bool(name)]
+	right_ends = [slk_dict[name] for name in right_measures[2:] if bool(name)]
+	measures = starts + ends
+	left_part = [column for column in left.columns if column not in id_vars and column not in measures]
+	right_part = [column for column in right.columns if column not in id_vars and column not in right_starts + right_ends]
+	if (
+		not same_measures
+		or starts != right_starts
+		or ends != right_ends
+		or len(starts) != len(ends)
+		or not left.columns.is_unique
+		or not right.columns.is_unique
+		or set(left_part) & set(right_part)
+		or any(name in _HELPER_COLUMNS or "lag" in str(name) or "lead" in str(name) for name in left_part + right_part)
+	):
+		return None
+	try:
+		keys = frames.key_columns("pandas", [left, right], id_vars, strict=True)
+	except TypeError:
+		return None
+	metres = {
+		side: {name: np.asarray(as_metres(frame[name].to_numpy()), dtype=np.int64) for name in measures}
+		for side, frame in (("left", left), ("right", right))
+	}
+
+	def table(side: str, frame_keys: List[Any]) -> Any:
+		columns = [metres[side][starts[0]], metres[side][ends[0]]] + ([metres[side][starts[1]]] if len(starts) > 1 else [])
+		return frames.table("pandas", [*frame_keys, *map(pa.array, columns)])
+
+	left_rows, right_rows = rows_with_two_values(left), rows_with_two_values(right)
+	left_row, right_row, first_cell, cells, overlap = native.interval_pieces(
+		table("left", keys[0]), table("right", keys[1]), len(id_vars), step, len(starts) > 1, left_rows, right_rows
+	)
+	if overlap:
+		return None
+
+	# The joined rows, one per piece: left columns at the left row, right
+	# columns at the right row (missing where none, as a left join gives).
+	pieces = left[id_vars].take(left_row).reset_index(drop=True)
+	for name in starts:
+		pieces[_CELL_NAMES[name]] = (metres["left"][name][left_row] + first_cell * step).astype(np.float64)
+	pieces = pd.concat(
+		[
+			pieces,
+			left[left_part].take(left_row).reset_index(drop=True),
+			right[right_part].set_axis(pd.RangeIndex(len(right))).reindex(right_row).reset_index(drop=True),
+		],
+		axis=1,
+	)
+	SLKs = [_CELL_NAMES[name] for name in ('START_TRUE', 'START_SLK') if name in starts]
+	if use_ranges:
+		keep = ~pieces.duplicated(subset=segment_ids + SLKs + split_at)
+	else:
+		# A left join keeps only the first right row of each cell here.
+		keep = ~pd.DataFrame({"row": left_row, "cell": first_cell}).duplicated().to_numpy()
+	pieces = pieces[np.asarray(keep)].reset_index(drop=True)
+	cells = cells[np.asarray(keep)]
+	if isinstance(summarise, dict) and not _reducible(pieces, summarise):
+		return None
+	runs = _runs(
+		pieces[segment_ids + SLKs + split_at], cells, np.arange(len(pieces)), pieces, SLKs, segment_ids, split_at,
+		step, summarise, validity,
+	)
+	if runs is None:
+		return None
+	result, SLKs, segment_ids, split_at, reduced = runs
+	return _summarised(result, SLKs, segment_ids, split_at, summarise, step, validity, reduced)

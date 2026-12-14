@@ -232,7 +232,9 @@ def _summarised(
 	#Summarise the data by `segment_id`
 	#By default, summarise the SLK into min and max columns, representing Start and End SLK respectively
 	if bool(summarise):
-		agg_dict = {SLK: [min, max] for SLK in SLKs}
+		# Python's min and max, as always; with `reduced`, every group is two
+		# rows of floats, which pandas' own min and max give identically.
+		agg_dict = {SLK: ["min", "max"] if reduced is not None else [min, max] for SLK in SLKs}
 		summary = None
 		# If an aggregation dictionary is provided to `summarise`, add the methods to the SLK method detailed in the previous step
 		if isinstance(summarise, dict) and reduced is None:
@@ -356,7 +358,8 @@ def _reductions(
 				if missing is not None:
 					out[_validity.mask_column(f"{column}_{_spec_name(spec)}")] = missing
 		if validity and column in validity:
-			indicator = frame[validity[column]].to_numpy(dtype=np.float64)[rows]
+			# NaN where a join found no row, which counts as no value.
+			indicator = np.nan_to_num(frame[validity[column]].to_numpy(dtype=np.float64)[rows])
 			invalid = np.add.reduceat(indicator * cells, heads) == 0
 			for spec in named:
 				if spec not in _validity.KEEP_VALUE:
@@ -474,9 +477,32 @@ def _first_and_last_cells(
 	cells["SLK"] = metres[start].to_numpy(dtype=np.float64)[keep]
 	if start_true is not None:
 		cells["true_SLK"] = metres[start_true].to_numpy(dtype=np.float64)[keep]
-	cells["__count"] = count[keep]
-	cells["__row"] = np.flatnonzero(keep)
-	cells = cells.sort_values(id_vars + SLKs + list(split_at), na_position="first")
+	return _runs(cells, count[keep], np.flatnonzero(keep), frame, SLKs, id_vars, list(split_at), segment_size, summarise, validity)
+
+
+def _runs(
+	cells: Any,
+	count: np.ndarray,
+	rows: np.ndarray,
+	frame: Any,
+	SLKs: List[str],
+	id_vars: List[str],
+	split_at: List[str],
+	segment_size: int,
+	summarise: Any,
+	validity: Optional[Dict[str, str]],
+) -> Optional[tuple[Any, List[str], List[str], List[str], Optional[Dict[str, np.ndarray]]]]:
+	"""Segments of runs of cells, given each run's first cell and its number of cells.
+
+	`cells` holds the keys, split values and first cell of each run (one per
+	row of `rows` in `frame`); a segment continues while runs with the same
+	group key touch. Returns two cells (first and last) per segment and the
+	summaries computed per segment, or None when runs overlap within their
+	`id_vars` (their cells would interleave in the sort).
+	"""
+	summarised = list(summarise) if isinstance(summarise, dict) else []
+	cells = cells.assign(__count=count, __row=rows)
+	cells = cells.sort_values(id_vars + SLKs + split_at, na_position="first")
 	count = cells.pop("__count").to_numpy()
 	order = cells.pop("__row").to_numpy()
 
@@ -487,8 +513,8 @@ def _first_and_last_cells(
 	# Overlapping rows interleave their cells in the sort: stretch them instead.
 	if np.any(same_ids[1:] & (first[1:] < first[:-1] + count[:-1] * segment_size)):
 		return None
-	keys = list(split_at) + id_vars
-	if start_true is not None:
+	keys = split_at + id_vars
+	if len(SLKs) > 1:
 		cells["slk_diff"] = cells["true_SLK"] - cells["SLK"]
 		keys = keys + ["slk_diff"]
 	groupkey = _groups(cells, keys)[0].ngroup().to_numpy()
@@ -507,4 +533,4 @@ def _first_and_last_cells(
 		result[name] = np.ravel(np.column_stack([values[heads], values[tails] + (count[tails] - 1) * segment_size]))
 	result.insert(0, "segment_id", np.repeat(segment[heads], 2))
 	reduced = _reductions(frame, order, count, heads, summarise, validity) if summarised else None
-	return result, SLKs, id_vars, list(split_at), reduced
+	return result, SLKs, id_vars, split_at, reduced

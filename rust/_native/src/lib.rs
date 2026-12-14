@@ -2369,6 +2369,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reshape::make_segments_frame, m)?)?;
     m.add_function(wrap_pyfunction!(reshape::stretch_frame, m)?)?;
     m.add_function(wrap_pyfunction!(reshape::repeated_reductions, m)?)?;
+    m.add_function(wrap_pyfunction!(reshape::interval_pieces, m)?)?;
     m.add_function(wrap_pyfunction!(group_ids, m)?)?;
     m.add_function(wrap_pyfunction!(linspace_steps_batch, m)?)?;
     m.add_function(wrap_pyfunction!(optimal_bisections_pq_full, m)?)?;
