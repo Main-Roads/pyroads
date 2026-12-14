@@ -27,6 +27,15 @@ def test_groups_follow_category_order():
     assert result.groupby("cross_section_number", sort=True)["road"].first().tolist() == ["B", "A", "A", "A"]
 
 
+def test_categorical_segments_skip_unused_levels_and_keep_missing_rows_separate():
+    road = pd.Categorical(["A", None, "B", None], categories=["B", "unused", "A"])
+    data = _lanes(road)
+    data["slk_from"] = [0.0, 0.0, 0.0, 1.0]
+    result = segmenter.segment_by_categories_and_slk_discontinuities(data, ["road"], MEASURES[0])
+    assert result.index.tolist() == [2, 0, 1, 3]
+    assert result.tolist() == [0, 1, 2, 3]
+
+
 def test_polars_cross_sections_keep_key_types_and_give_row_positions():
     # Polars categories sort by value, as Polars sorts them (and as 0.9.1 did).
     frame = pl.from_pandas(_lanes(["B", "B", "A", "A"])).with_columns(pl.col("road").cast(pl.Categorical))
