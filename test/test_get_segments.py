@@ -62,3 +62,18 @@ def test_a_real_minus_one_is_not_a_missing_value():
     result = get_segments(_surfaces([1.0, -1.0, float("nan"), 1.0, 1.0]), id_vars=["road"], start="s", end="e", split_at=["surf"])
     assert result["surf"].tolist()[:2] == [1.0, -1.0]
     assert len(result) == 4
+
+
+def test_callback_summaries_see_one_value_per_metre_without_stretching(monkeypatch):
+    from pyroads.reshape._functions import get_segments as module
+
+    def no_stretch(*args, **kwargs):
+        raise AssertionError("stretched")
+
+    def spread(values):
+        return float(values.max() - values.min()) + len(values)
+
+    monkeypatch.setattr(module, "stretch", no_stretch)
+    data = pd.DataFrame({"road": ["A", "A"], "s": [0.0, 1.0], "e": [1.0, 1.001], "v": [1.0, 4.0]})
+    result = get_segments(data, id_vars=["road"], start="s", end="e", summarise={"v": spread})
+    assert result["v_spread"].tolist() == [3.0 + 1001]

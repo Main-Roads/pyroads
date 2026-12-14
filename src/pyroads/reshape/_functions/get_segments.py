@@ -299,19 +299,31 @@ _HELPER_COLUMNS = {
 _REDUCERS = {"mean", "sum", "min", "max", "first", "last", "count", "size"}
 
 
+def _spec_name(spec: Any) -> str:
+	return spec if isinstance(spec, str) else getattr(spec, "__name__", "<lambda>")
+
+
 def _reducible(data: Any, summarise: Any) -> bool:
-	"""Whether every summary is a built-in reducer the rows can give without stretching."""
+	"""Whether every summary is a built-in reducer the rows can give without
+	stretching, or a named function that can be called once per segment."""
 	if not isinstance(summarise, dict) or not summarise:
 		return False
 	for column, specs in summarise.items():
 		specs = specs if isinstance(specs, list) else [specs]
-		if column not in data.columns or not specs or len(set(map(str, specs))) != len(specs):
+		names = [_spec_name(spec) for spec in specs]
+		if column not in data.columns or not specs or len(set(names)) != len(names):
 			return False
-		if not all(isinstance(spec, str) and spec in _REDUCERS for spec in specs):
-			return False
-		dtype = data[column].dtype
-		if not (isinstance(dtype, np.dtype) and dtype.kind in "if" and dtype.itemsize == 8):
-			return False
+		for spec, name in zip(specs, names):
+			if callable(spec) and not isinstance(spec, str):
+				# pandas renames repeated lambdas; keep those on the stretched path.
+				if name.startswith("<"):
+					return False
+				continue
+			if not (isinstance(spec, str) and spec in _REDUCERS):
+				return False
+			dtype = data[column].dtype
+			if not (isinstance(dtype, np.dtype) and dtype.kind in "if" and dtype.itemsize == 8):
+				return False
 	return True
 
 
@@ -324,8 +336,6 @@ def _reductions(
 	validity: Optional[Dict[str, str]],
 ) -> Dict[str, np.ndarray]:
 	"""Summary columns per segment, as pandas gives them over the stretched cells."""
-	from pyroads._backend import native
-
 	tails = np.r_[heads[1:], len(rows)] - 1
 	offsets = np.r_[heads, len(rows)].astype(np.int64)
 	cells = count.astype(np.int64)
@@ -333,31 +343,80 @@ def _reductions(
 	out: Dict[str, np.ndarray] = {}
 	for column, specs in summarise.items():
 		specs = specs if isinstance(specs, list) else [specs]
-		values = frame[column].to_numpy()[rows]
-		total, valid, low, high, first, last = native.repeated_reductions(
-			np.ascontiguousarray(values, dtype=np.float64), cells, offsets
-		)
-		with np.errstate(invalid="ignore", divide="ignore"):
-			results = {"mean": np.where(valid > 0, total / np.maximum(valid, 1), np.nan), "count": valid, "size": size}
-		if values.dtype.kind == "i":
-			results.update(
-				sum=np.add.reduceat(values * cells, heads),
-				min=np.minimum.reduceat(values, heads),
-				max=np.maximum.reduceat(values, heads),
-				first=values[heads],
-				last=values[tails],
-			)
-		else:
-			results.update(sum=total, min=low, max=high, first=first, last=last)
+		named = [spec for spec in specs if isinstance(spec, str)]
+		results: Dict[str, np.ndarray] = {}
+		if named:
+			results = _built_in_reductions(frame[column].to_numpy()[rows], cells, heads, tails, offsets, size)
 		for spec in specs:
-			out[f"{column}_{spec}"] = results[spec]
+			if isinstance(spec, str):
+				out[f"{column}_{spec}"] = results[spec]
+			else:
+				values, missing = _called(frame[column], rows, cells, heads, spec, bool(validity and column in validity))
+				out[f"{column}_{_spec_name(spec)}"] = values
+				if missing is not None:
+					out[_validity.mask_column(f"{column}_{_spec_name(spec)}")] = missing
 		if validity and column in validity:
 			indicator = frame[validity[column]].to_numpy(dtype=np.float64)[rows]
 			invalid = np.add.reduceat(indicator * cells, heads) == 0
-			for spec in specs:
+			for spec in named:
 				if spec not in _validity.KEEP_VALUE:
 					out[_validity.mask_column(f"{column}_{spec}")] = invalid
 	return out
+
+
+def _built_in_reductions(
+	values: np.ndarray, cells: np.ndarray, heads: np.ndarray, tails: np.ndarray, offsets: np.ndarray, size: np.ndarray
+) -> Dict[str, np.ndarray]:
+	from pyroads._backend import native
+
+	total, valid, low, high, first, last = native.repeated_reductions(
+		np.ascontiguousarray(values, dtype=np.float64), cells, offsets
+	)
+	with np.errstate(invalid="ignore", divide="ignore"):
+		results = {"mean": np.where(valid > 0, total / np.maximum(valid, 1), np.nan), "count": valid, "size": size}
+	if values.dtype.kind == "i":
+		results.update(
+			sum=np.add.reduceat(values * cells, heads),
+			min=np.minimum.reduceat(values, heads),
+			max=np.maximum.reduceat(values, heads),
+			first=values[heads],
+			last=values[tails],
+		)
+	else:
+		results.update(sum=total, min=low, max=high, first=first, last=last)
+	return results
+
+
+def _called(
+	column: Any, rows: np.ndarray, cells: np.ndarray, heads: np.ndarray, function: Any, polars: bool
+) -> tuple[np.ndarray, Optional[np.ndarray]]:
+	"""`function` called once per segment on its values, one per stretched cell.
+
+	pandas calls the function and assembles the results, as it does for the
+	stretched rows: a frame with one row per segment is grouped by segment,
+	and each call receives that segment's values with the labels the
+	stretched rows would have had. For Polars input, a result of None or
+	pd.NA is missing.
+	"""
+	tails = np.r_[heads[1:], len(rows)]
+	first_cell = np.r_[0, np.cumsum(cells)]
+	missing = np.zeros(len(heads), dtype=bool)
+
+	def call(group: pd.Series) -> Any:
+		segment = int(group.index.to_numpy()[0])
+		positions = np.repeat(rows[heads[segment]:tails[segment]], cells[heads[segment]:tails[segment]])
+		values = column.take(positions)
+		start = int(first_cell[heads[segment]])
+		values.index = pd.RangeIndex(start, start + len(values))
+		result = function(values)
+		if polars and (result is None or result is pd.NA):
+			missing[segment] = True
+			return np.nan
+		return result
+
+	stand_in = column.take(rows[heads]).set_axis(pd.RangeIndex(len(heads)))
+	values = stand_in.groupby(level=0).agg(call).to_numpy()
+	return values, (missing if polars else None)
 
 
 def _first_and_last_cells(
