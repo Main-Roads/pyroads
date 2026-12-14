@@ -76,6 +76,25 @@ fn parallel_groups(groups: usize, rows: usize) -> bool {
     groups > 1 && rows >= PARALLEL_MIN_ITEMS
 }
 
+/// Bound intermediate output by input rows rather than the number of groups.
+/// Never split a group: its sweep must retain the full event history.
+fn batches(buckets: &Buckets) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == buckets.len() {
+            return None;
+        }
+        let limit = buckets.offsets[start] + 65_536;
+        let end = start
+            + buckets.offsets[start + 1..]
+                .partition_point(|&offset| offset <= limit)
+                .max(1);
+        let batch = start..end;
+        start = end;
+        Some(batch)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // cross_sections
 
@@ -98,6 +117,7 @@ fn cross_section_group(
     measures: &Measures,
     ascending: &[u32],
     descending: &[u32],
+    normalised: bool,
 ) -> Result<(CrossSectionRows, i64), String> {
     let m = rows.len();
     let row = |event: usize| rows[event % m];
@@ -154,12 +174,14 @@ fn cross_section_group(
         path: &path,
         source: &source,
     };
-    let mut out = CrossSectionRows::default();
+    let mut out = CrossSectionRows {
+        normalised,
+        ..Default::default()
+    };
     let sections = cross_sections_group(&events, &mut out)?;
     for value in out.source.iter_mut() {
         *value = source_rows[*value as usize];
     }
-    out.path = Vec::new();
     Ok((out, sections))
 }
 
@@ -167,6 +189,7 @@ fn run_cross_sections(
     columns: &[Column],
     n_group: usize,
     n_cross: usize,
+    normalised: bool,
 ) -> Result<Result<CrossSectionOutput, Failure>, String> {
     let n_keys = n_group + n_cross;
     let measures = Measures::new(&columns[n_keys..])?;
@@ -200,39 +223,43 @@ fn run_cross_sections(
     drop(ranks);
     let buckets = Buckets::new(&groups, n_groups as usize);
     drop(groups);
-    let results = collect_indexed(
-        buckets.len(),
-        parallel_groups(buckets.len(), rows),
-        |group| cross_section_group(buckets.group(group), &measures, &ascending, &descending),
-    );
-    let mut parts = Vec::with_capacity(results.len());
-    for result in results {
-        parts.push(result?);
-    }
-    let total: usize = parts.iter().map(|(rows, _)| rows.section.len()).sum();
+    let total = buckets.rows.len();
+    let measures_capacity = if normalised { buckets.len() } else { total };
     let mut output = CrossSectionOutput {
         section: Vec::with_capacity(total),
-        true_from: Vec::with_capacity(total),
-        true_to: Vec::with_capacity(total),
-        slk_from: Vec::with_capacity(total),
-        slk_to: Vec::with_capacity(total),
+        true_from: Vec::with_capacity(measures_capacity),
+        true_to: Vec::with_capacity(measures_capacity),
+        slk_from: Vec::with_capacity(measures_capacity),
+        slk_to: Vec::with_capacity(measures_capacity),
         overlap: Vec::with_capacity(total),
         rows: Vec::with_capacity(total),
     };
     let mut section_offset = 0;
-    for (rows, sections) in parts {
-        output.section.extend(
-            rows.section
-                .into_iter()
-                .map(|section| section + section_offset),
-        );
-        output.true_from.extend(rows.true_from);
-        output.true_to.extend(rows.true_to);
-        output.slk_from.extend(rows.slk_from);
-        output.slk_to.extend(rows.slk_to);
-        output.overlap.extend(rows.overlap);
-        output.rows.extend(rows.source);
-        section_offset += sections;
+    for batch in batches(&buckets) {
+        let results = collect_indexed(batch.len(), parallel_groups(batch.len(), rows), |i| {
+            cross_section_group(
+                buckets.group(batch.start + i),
+                &measures,
+                &ascending,
+                &descending,
+                normalised,
+            )
+        });
+        for result in results {
+            let (rows, sections) = result?;
+            output.section.extend(
+                rows.section
+                    .into_iter()
+                    .map(|section| section + section_offset),
+            );
+            output.true_from.extend(rows.true_from);
+            output.true_to.extend(rows.true_to);
+            output.slk_from.extend(rows.slk_from);
+            output.slk_to.extend(rows.slk_to);
+            output.overlap.extend(rows.overlap);
+            output.rows.extend(rows.source);
+            section_offset += sections;
+        }
     }
     Ok(Ok(output))
 }
@@ -254,13 +281,14 @@ type CrossSectionsResult = (
 /// `(section, true_from, true_to, slk_from, slk_to, overlap, row)`, where
 /// `row` is the input row each output row describes.
 #[pyfunction]
-#[pyo3(signature = (table, n_group, n_cross, n_threads = 0))]
+#[pyo3(signature = (table, n_group, n_cross, n_threads = 0, normalised = false))]
 pub(crate) fn cross_sections_frame<'py>(
     py: Python<'py>,
     table: &Bound<'py, PyAny>,
     n_group: usize,
     n_cross: usize,
     n_threads: usize,
+    normalised: bool,
 ) -> PyResult<CrossSectionsResult> {
     let columns = arrow_io::import_table(table)?;
     if columns.len() != n_group + n_cross + 4 {
@@ -270,8 +298,10 @@ pub(crate) fn cross_sections_frame<'py>(
     }
     let outcome = py
         .detach(|| {
-            with_threads(n_threads, || run_cross_sections(&columns, n_group, n_cross))
-                .and_then(|result| result)
+            with_threads(n_threads, || {
+                run_cross_sections(&columns, n_group, n_cross, normalised)
+            })
+            .and_then(|result| result)
         })
         .map_err(value_error)?;
     let (failure, output) = match outcome {
@@ -395,16 +425,7 @@ fn run_overlay(
     }
     let buckets = Buckets::new(&groups, n_groups as usize);
     drop(groups);
-    let results = collect_indexed(
-        buckets.len(),
-        parallel_groups(buckets.len(), buckets.rows.len()),
-        |group| {
-            let rows = buckets.group(group);
-            let out = overlay_group(rows, n_first, [&measures[0], &measures[1]]);
-            (out, rows.first().copied().unwrap_or(0) as i64)
-        },
-    );
-    let total: usize = results.iter().map(|(rows, _)| rows.true_from.len()).sum();
+    let total = buckets.rows.len();
     let mut output = OverlayOutput {
         rows: OverlayRows {
             true_from: Vec::with_capacity(total),
@@ -416,11 +437,18 @@ fn run_overlay(
         },
         key_row: Vec::with_capacity(total),
     };
-    for (rows, key_row) in results {
-        output
-            .key_row
-            .extend(std::iter::repeat_n(key_row, rows.true_from.len()));
-        output.rows.append(rows);
+    for batch in batches(&buckets) {
+        let results = collect_indexed(batch.len(), parallel_groups(batch.len(), total), |index| {
+            let rows = buckets.group(batch.start + index);
+            let out = overlay_group(rows, n_first, [&measures[0], &measures[1]]);
+            (out, rows.first().copied().unwrap_or(0) as i64)
+        });
+        for (rows, key_row) in results {
+            output
+                .key_row
+                .extend(std::iter::repeat_n(key_row, rows.true_from.len()));
+            output.rows.append(rows);
+        }
     }
     Ok(Ok(output))
 }
