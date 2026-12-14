@@ -444,6 +444,18 @@ struct Pieces {
 /// is constant: one entry per matching right row (in right row order), or
 /// one with right row -1 where none matches.
 fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
+    // Overlapping left rows interleave in the grid sort. Reject them before
+    // allocating the right-hand index or constructing any pieces.
+    let mut order: Vec<usize> = (0..left.rows.len()).collect();
+    let sort_start = |index: usize| left.start[index] + left.offset[index];
+    order.sort_unstable_by_key(|&index| (left.key[index], sort_start(index)));
+    if order.windows(2).any(|pair| {
+        left.key[pair[0]] == left.key[pair[1]]
+            && sort_start(pair[1]) < sort_start(pair[0]) + left.cells[pair[0]] * step
+    }) {
+        return (Pieces::default(), true);
+    }
+    drop(order);
     // Right rows that can share cells: same key, same residue of the start
     // modulo the step and the same secondary offset, sorted by start.
     let mut classes: HashMap<(u32, i64, i64), Vec<usize>> = HashMap::new();
@@ -488,53 +500,80 @@ fn interval_pieces_run(left: &Side, right: &Side, step: i64) -> (Pieces, bool) {
                 }
             }
         }
-        let mut bounds: Vec<i64> = vec![0, cells];
-        for &(from, to, _) in &matches {
-            bounds.push(from);
-            bounds.push(to);
-        }
-        bounds.sort_unstable();
-        bounds.dedup();
-        matches.sort_by_key(|&(_, _, row)| row);
-        for pair in bounds.windows(2) {
-            let (from, to) = (pair[0], pair[1]);
-            let mut any = false;
-            for &(match_from, match_to, row) in &matches {
-                if match_from <= from && match_to >= to {
-                    out.left.push(left.rows[index] as i64);
-                    out.right.push(row as i64);
-                    out.first_cell.push(from);
-                    out.cells.push(to - from);
-                    any = true;
-                }
-            }
-            if !any {
+        let mut emit = |from: i64, to: i64, row: i64| {
+            if from < to {
                 out.left.push(left.rows[index] as i64);
-                out.right.push(-1);
+                out.right.push(row);
                 out.first_cell.push(from);
                 out.cells.push(to - from);
             }
+        };
+        let mut cursor = 0;
+        if matches.windows(2).all(|pair| pair[0].1 <= pair[1].0) {
+            for (from, to, row) in matches {
+                emit(cursor, from, -1);
+                emit(from, to, row as i64);
+                cursor = to;
+            }
+        } else {
+            // Emit only active matches, in original right-row order.
+            let mut events = Vec::with_capacity(2 * matches.len());
+            for (from, to, row) in matches {
+                events.push((from, true, row));
+                events.push((to, false, row));
+            }
+            events.sort_unstable();
+            let mut active = std::collections::BTreeSet::<usize>::new();
+            for (at, entering, row) in events {
+                if cursor < at {
+                    if active.is_empty() {
+                        emit(cursor, at, -1);
+                    }
+                    for &row in &active {
+                        emit(cursor, at, row as i64);
+                    }
+                    cursor = at;
+                }
+                if entering {
+                    active.insert(row);
+                } else {
+                    active.remove(&row);
+                }
+            }
         }
+        emit(cursor, cells, -1);
         out
     };
-    let parts = map_output(left.rows.len(), piece_of);
     let mut pieces = Pieces::default();
-    for part in parts {
-        pieces.left.extend(part.left);
-        pieces.right.extend(part.right);
-        pieces.first_cell.extend(part.first_cell);
-        pieces.cells.extend(part.cells);
+    for start in (0..left.rows.len()).step_by(16384) {
+        let count = (left.rows.len() - start).min(16384);
+        for part in map_output(count, |i| piece_of(start + i)) {
+            pieces.left.extend(part.left);
+            pieces.right.extend(part.right);
+            pieces.first_cell.extend(part.first_cell);
+            pieces.cells.extend(part.cells);
+        }
     }
-    // Left rows whose cells overlap within a key interleave in the sort the
-    // summaries use; the caller handles those the slow way.
-    let mut order: Vec<usize> = (0..left.rows.len()).collect();
-    let sort_start = |index: usize| left.start[index] + left.offset[index];
-    order.sort_unstable_by_key(|&index| (left.key[index], sort_start(index)));
-    let overlap = order.windows(2).any(|pair| {
-        left.key[pair[0]] == left.key[pair[1]]
-            && sort_start(pair[1]) < sort_start(pair[0]) + left.cells[pair[0]] * step
-    });
-    (pieces, overlap)
+    (pieces, false)
+}
+
+#[test]
+fn interval_events_keep_right_row_precedence_and_gaps() {
+    let side = |start: Vec<i64>, cells| Side {
+        rows: (0..start.len()).collect(),
+        key: vec![0; start.len()],
+        offset: vec![0; start.len()],
+        start,
+        cells,
+    };
+    let left = side(vec![0], vec![8]);
+    let right = side(vec![3, 1, 5], vec![2, 4, 1]);
+    let (pieces, overlap) = interval_pieces_run(&left, &right, 1);
+    assert!(!overlap);
+    assert_eq!(pieces.right, [-1, 1, 0, 1, 2, -1]);
+    assert_eq!(pieces.first_cell, [0, 1, 3, 3, 5, 6]);
+    assert_eq!(pieces.cells, [1, 2, 2, 2, 1, 2]);
+    assert!(interval_pieces_run(&right, &left, 1).1);
 }
 
 type PiecesResult = (
