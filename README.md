@@ -210,8 +210,8 @@ compatible ArcGIS REST endpoint. `query_params` replaces all defaults;
 
 ## Compatibility
 
-Every public function accepts pandas DataFrames or Polars DataFrames and
-returns the same type. Polars results mark a missing value `null` and keep a
+The merge, segmenter, homogeneous segmentation, reshape and mapping functions
+accept pandas DataFrames or Polars DataFrames and return the same type. Polars results mark a missing value `null` and keep a
 NaN that arithmetic produced; Polars frames have no index, so "index"
 outputs are row positions.
 
