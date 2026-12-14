@@ -2,7 +2,7 @@ from typing import Any, List, Optional, Tuple
 import pandas
 import numpy as np
 
-from pyroads import _threads
+from pyroads import _edge, _threads
 from pyroads._backend import native
 from pyroads._dataframe import supports_pandas_and_polars
 from . import _native_frames as frames
@@ -72,8 +72,9 @@ def split_rows_by_category_to_max_segment_length(
     if kind == "polars":
         import polars as pl
 
-        rows = np.repeat(segment_row, counts)
+        rows = pl.Series(np.repeat(segment_row, counts)).cast(pl.get_index_type())
         columns: dict[str, Any] = {category: data[category].gather(rows) for category in categories}
+        del rows
         columns["segment_index"] = np.repeat(segment_id.astype(np.int64), counts)
         columns[measure_slk[0]] = slk_from
         columns[measure_slk[1]] = slk_to
@@ -81,8 +82,8 @@ def split_rows_by_category_to_max_segment_length(
         columns[measure_true[1]] = true_to
         result = pl.DataFrame(columns)
         if value_columns:
-            positions = pl.Series(source).replace(-1, None)
-            result = result.hstack(data.select(pl.col(value_columns).gather(positions)))
+            positions = pl.Series(_edge.masked_codes(source)).cast(pl.get_index_type())
+            result = result.hstack([data[name].gather(positions) for name in value_columns])
         return result
 
     # Index levels go through Python scalars, as earlier versions did. The
@@ -91,11 +92,13 @@ def split_rows_by_category_to_max_segment_length(
     index_levels = [np.asarray(data[category].iloc[segment_row[used]].tolist()) for category in categories]
     index_levels.append(np.asarray(segment_id[used].tolist()))
     index = pandas.MultiIndex.from_arrays(arrays=index_levels, names=[*categories, "segment_index"])
+    del index_levels
     result = pandas.DataFrame(
-        np.column_stack([slk_from, slk_to, true_from, true_to]),
+        dict(enumerate([slk_from, slk_to, true_from, true_to])),
         index=index.repeat(counts[used]),
-        columns=pandas.Index([*measure_slk, *measure_true]),
+        copy=False,
     )
+    result.columns = pandas.Index([*measure_slk, *measure_true])
     if not value_columns:
         return result
     # Rows that overlap no input row (-1) get missing values, as a left join would give.
