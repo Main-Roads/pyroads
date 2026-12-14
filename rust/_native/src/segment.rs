@@ -26,12 +26,21 @@ pub(crate) fn value_error(error: impl std::fmt::Display) -> PyErr {
 /// Sorted codes for key columns that are split over several parts (frames).
 pub(crate) fn key_ranks(keys: &[Vec<&Column>]) -> Result<Vec<Ranks>, String> {
     use rayon::prelude::*;
-    keys.par_iter()
-        .map(|parts| {
-            encode::sorted_codes(parts, true)?
-                .ok_or_else(|| "a key column holds text in one frame and numbers in another".into())
-        })
-        .collect()
+    let rank = |parts: &Vec<&Column>| {
+        encode::sorted_codes(parts, true)?
+            .ok_or_else(|| "a key column holds text in one frame and numbers in another".into())
+    };
+    // Cheap category lookups do not warrant retaining a full row buffer
+    // in each worker's allocator across repeated calls.
+    if keys
+        .iter()
+        .flatten()
+        .all(|part| matches!(part.data_type, arrow_schema::DataType::Dictionary(..)))
+    {
+        keys.iter().map(rank).collect()
+    } else {
+        keys.par_iter().map(rank).collect()
+    }
 }
 
 struct Measures<'a> {

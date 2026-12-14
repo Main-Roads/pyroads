@@ -72,13 +72,9 @@ fn visit_text<'a>(array: &'a dyn Array, f: &mut dyn FnMut(Option<&'a str>)) {
             visit_text(dictionary.values().as_ref(), &mut |value| {
                 values.push(value)
             });
-            for (row, key) in dictionary.normalized_keys().into_iter().enumerate() {
-                f(if array.is_null(row) {
-                    None
-                } else {
-                    values[key]
-                });
-            }
+            visit_numbers(dictionary.keys(), false, false, &mut |key| {
+                f(key.and_then(|key| values[key as usize]));
+            });
         }
         DataType::Null => (0..array.len()).for_each(|_| f(None)),
         other => unreachable!("not a text column: {other}"),
@@ -166,13 +162,9 @@ fn visit_numbers(
                 nan_is_missing,
                 &mut |value| values.push(value),
             );
-            for (row, key) in dictionary.normalized_keys().into_iter().enumerate() {
-                f(if array.is_null(row) {
-                    None
-                } else {
-                    values[key]
-                });
-            }
+            visit_numbers(dictionary.keys(), false, false, &mut |key| {
+                f(key.and_then(|key| values[key as usize]));
+            });
         }
         DataType::Null => (0..array.len()).for_each(|_| f(None)),
         other => unreachable!("not a numeric column: {other}"),
@@ -312,6 +304,42 @@ fn dictionary_order(parts: &[&Column]) -> Option<Vec<arrow_array::ArrayRef>> {
     Some(dictionaries)
 }
 
+/// A single dictionary is already in category order. Hash its values once,
+/// not once per row, then compact away unused categories.
+fn dictionary_ranks(array: &dyn Array, nan_is_missing: bool) -> Result<Ranks, String> {
+    let dictionary = array.as_any_dictionary();
+    let values = Column {
+        data_type: dictionary.values().data_type().clone(),
+        chunks: vec![dictionary.values().clone()],
+    };
+    let codes = factorize(&values, nan_is_missing)?;
+    let mut ranks = vec![NONE; codes.first_seen.len()];
+    let mut rows = Vec::with_capacity(array.len());
+    visit_numbers(dictionary.keys(), false, false, &mut |key| {
+        let code = key.map_or(NONE, |key| codes.parts[0][key as usize]);
+        if code != NONE {
+            ranks[code as usize] = 0;
+        }
+        rows.push(code);
+    });
+    let mut n = 0;
+    for rank in &mut ranks {
+        if *rank != NONE {
+            *rank = n;
+            n += 1;
+        }
+    }
+    for code in &mut rows {
+        if *code != NONE {
+            *code = ranks[*code as usize];
+        }
+    }
+    Ok(Ranks {
+        parts: vec![rows],
+        n,
+    })
+}
+
 /// Codes of one column, split over several parts, numbered in the order
 /// `pandas.factorize(sort=True)` and `groupby(sort=True)` use: text by code
 /// point, numbers by value, categories by category order. Returns `None`
@@ -320,6 +348,13 @@ pub(crate) fn sorted_codes(
     parts: &[&Column],
     nan_is_missing: bool,
 ) -> Result<Option<Ranks>, String> {
+    if let [part] = parts
+        && let [chunk] = part.chunks.as_slice()
+        && matches!(part.data_type, DataType::Dictionary(..))
+        && chunk.as_any_dictionary().values().len() <= chunk.len()
+    {
+        return dictionary_ranks(chunk.as_ref(), nan_is_missing).map(Some);
+    }
     let Some((codes, uniques)) = encode_parts_with_uniques(parts, nan_is_missing)? else {
         return Ok(None);
     };
