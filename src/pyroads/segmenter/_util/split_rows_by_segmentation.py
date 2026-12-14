@@ -1,7 +1,8 @@
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 import pandas
 import numpy as np
 
+from pyroads import _threads
 from pyroads._backend import native
 from . import _native_frames as frames
 from .check_segmentation import (
@@ -24,7 +25,8 @@ def split_rows_by_segmentation(
         measure_true:Tuple[str,str],
         name_original_index:str,
         name_additional_index:str,
-        relax_slk_checks:bool=False
+        relax_slk_checks:bool=False,
+        n_jobs:Optional[int]=None,
     ):
     """
     Combines two segmentations, returning a new dataframe. The new segmentation will
@@ -52,6 +54,7 @@ def split_rows_by_segmentation(
         name_original_index: The desired name of the column that will be output into result. The value in this column will be the integer index of the row in `original_segmentation` that corresponds to each row of the `result`. Typically `'original_index'`
         name_additional_index:  The desired name of the column that will be output into result. The value in this column will be the integer index of the row in `original_segmentation` that corresponds to each row of the `result`. Typically `'additional_index'`
         relax_slk_checks:  Relax the ordered and disjoint checks on the addititional_segments dataframe SLK columns. Sometimes it is valid to have an SLK_END < SLK_START when the segment lies inside a point of equation. False by default untill further testing.
+        n_jobs: Native threads; see `pyroads.set_num_threads`.
     """
     
     if (name_original_index==name_additional_index):
@@ -86,7 +89,7 @@ def split_rows_by_segmentation(
         for frame_keys, frame in zip(keys, segmentations)
     ]
     failure, true_from, true_to, slk_from, slk_to, original_index, additional_index, key_row = native.overlay_frames(
-        *tables, len(categories), relax_slk_checks
+        *tables, len(categories), relax_slk_checks, _threads.resolve(n_jobs)
     )
     if failure is not None:
         part, measure, check, row = failure

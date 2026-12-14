@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Hashable
-from typing import Any
+from typing import Any, Optional
 
 import numpy.typing as npt
 import pandas as pd
 
+from pyroads import _threads
 from pyroads._backend import native
 from .. import _native_frames as frames
 from ..check_segmentation import measures_are_numeric, raise_linear_index_failure, raise_ordered_failure
@@ -27,6 +28,7 @@ def cross_sections(
     out_col_name_cross_section_number: str = "cross_section_number",
     out_col_name_original_index: str = "original_index",
     out_col_name_overlap: str = "overlap",
+    n_jobs: Optional[int] = None,
 ) -> Any:
     """Return intervals grouped by their active cross-section categories.
 
@@ -35,6 +37,7 @@ def cross_sections(
 
     ``segmentation`` may be a pandas or a Polars DataFrame; the result has the
     same type. For Polars input, ``original_index`` holds row positions.
+    ``n_jobs`` sets the native threads (see :func:`pyroads.set_num_threads`).
     """
     kind = frames.kind_of(segmentation)
     measures_are_numeric(segmentation, measure_slk, measure_true)
@@ -44,7 +47,10 @@ def cross_sections(
     keys = frames.key_columns(kind, [segmentation], categories)[0]
     measures = frames.measure_columns(kind, segmentation, [*measure_slk, *measure_true])
     failure, section, true_from, true_to, slk_from, slk_to, overlap, rows = native.cross_sections_frame(
-        frames.table(kind, [*keys, *measures]), len(group_categories), len(cross_section_categories)
+        frames.table(kind, [*keys, *measures]),
+        len(group_categories),
+        len(cross_section_categories),
+        _threads.resolve(n_jobs),
     )
     if failure is not None:
         _, measure, check, row = failure
@@ -89,6 +95,7 @@ def cross_sections_normalised(
     out_col_name_cross_section_number: str = "cross_section_number",
     out_col_name_original_index: str = "original_index",
     out_col_name_overlap: str = "overlap",
+    n_jobs: Optional[int] = None,
 ):
     """Return a group table and normalized cross-section table."""
     result = cross_sections(
@@ -100,6 +107,7 @@ def cross_sections_normalised(
         out_col_name_cross_section_number=out_col_name_cross_section_number,
         out_col_name_original_index=out_col_name_original_index,
         out_col_name_overlap=out_col_name_overlap,
+        n_jobs=n_jobs,
     )
     group_columns = [out_col_name_cross_section_number, *group_categories, *measure_true, *measure_slk]
     cross_section_columns = [

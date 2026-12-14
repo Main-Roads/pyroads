@@ -1592,6 +1592,12 @@ fn sized_pool(n_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     Ok(pool)
 }
 
+/// The number of threads in the global pool.
+#[pyfunction]
+fn global_num_threads() -> usize {
+    rayon::current_num_threads()
+}
+
 /// Run `f` on `n_threads` workers; 0 (or the global pool's width) uses the global pool.
 fn with_threads<R: Send>(n_threads: usize, f: impl FnOnce() -> R + Send) -> Result<R, String> {
     if n_threads == 0 || n_threads == rayon::current_num_threads() {
@@ -2319,6 +2325,7 @@ fn segment_ids_by_true_discontinuity<'py>(
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(global_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(segment::cross_sections_frame, m)?)?;
     m.add_function(wrap_pyfunction!(segment::overlay_frames, m)?)?;
     m.add_function(wrap_pyfunction!(segment::check_measure, m)?)?;

@@ -1,7 +1,8 @@
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 import pandas
 import numpy as np
 
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads._dataframe import supports_pandas_and_polars
 from . import _native_frames as frames
@@ -16,6 +17,7 @@ def split_rows_by_category_to_max_segment_length(
     categories:List[str],
     max_segment_length:float,
     min_segment_length:float=0,
+    n_jobs:Optional[int]=None,
 ) -> Any:
     """
     Split rows by category, then into segments of even length.
@@ -31,6 +33,7 @@ def split_rows_by_category_to_max_segment_length(
         measure_true (tuple[str,str]):        column names of true measure to segment by; eg ("true_from", "true_to")
         categories (list[str]):               column names of categories to segment by; eg ["road", "cwy"]
         max_segment_length (float):           This is the target segment length. May not be achieved at the segment ends. Segments will be made at integer multiples of this value.
+        n_jobs (int, optional):               Native threads; see `pyroads.set_num_threads`.
         min_segment_length (float, optional): Segments shorter than this will be merged with adjacent segments. Only happens to the first and last observation in each segment id. Default is Zero.
     Returns:
         pandas.DataFrame: indexed by (*categories, segment_index). For a Polars
@@ -57,7 +60,11 @@ def split_rows_by_category_to_max_segment_length(
 
     measures = frames.measure_columns(kind, data, [*measure_slk, *measure_true])
     segment_row, segment_id, counts, slk_from, slk_to, true_from, true_to, source = native.max_length_frame(
-        frames.table(kind, [*keys, *measures]), len(keys), float(max_segment_length), float(min_segment_length)
+        frames.table(kind, [*keys, *measures]),
+        len(keys),
+        float(max_segment_length),
+        float(min_segment_length),
+        _threads.resolve(n_jobs),
     )
     index_columns = {*categories, *measure_slk, *measure_true}
     value_columns = [column for column in frames.column_names(data) if column not in index_columns]

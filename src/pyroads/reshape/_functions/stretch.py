@@ -5,6 +5,7 @@ import pandas as pd
 
 from .as_metres import as_metres
 from ._rows import assemble, rows_with_two_values
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads._dataframe import _to_pandas, supports_pandas_and_polars
 from pyroads.segmenter._util import _native_frames as frames
@@ -19,7 +20,8 @@ def stretch(
 		segment_size: Union[int, Literal["GCD"]] = 'GCD',
 		sort: Optional[list[str]] = None,
 		as_km: bool = True,
-		keep_ranges: bool = False
+		keep_ranges: bool = False,
+		n_jobs: Optional[int] = None,
 	) -> Any:
 	"""
 	Replicates rows such that all observations have the same SLK length.
@@ -41,6 +43,7 @@ def stretch(
 		sort (list[str]): Columns to sort the dataframe by.
 		as_km (bool): Return output will be in kilometres.
 		keep_ranges (bool): Retains the slk_from and slk_to columns, but the values are repeated. Useful for regrouping into original intervals later.
+		n_jobs (int): Native threads; see `pyroads.set_num_threads`.
 	"""
 
 	kind = frames.kind_of(data)
@@ -73,7 +76,7 @@ def stretch(
 	table = frames.table(kind, frames.measure_columns(kind, data, [original[slk] for slk in SLKs]))
 	size = None if segment_size == 'GCD' else float(segment_size)
 	try:
-		gcd, source, columns = native.stretch_frame(table, rows, size)
+		gcd, source, columns = native.stretch_frame(table, rows, size, _threads.resolve(n_jobs))
 	except ValueError as error:
 		if str(error) == "not finite":
 			for slk in SLKs:

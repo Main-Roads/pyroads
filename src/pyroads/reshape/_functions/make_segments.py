@@ -5,6 +5,7 @@ import pandas as pd
 
 from .as_metres import as_metres
 from ._rows import assemble, rows_with_two_values
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads._dataframe import supports_pandas_and_polars
 from pyroads.segmenter._util import _native_frames as frames
@@ -21,6 +22,7 @@ def make_segments(
 	km: bool = True,
 	id: bool = False,
 	as_km: Optional[bool] = None,
+	n_jobs: Optional[int] = None,
 	) -> 'pd.DataFrame':
 
 	"""
@@ -38,6 +40,7 @@ def make_segments(
 	max_segment (int): Maximum segment length of output. Segments in the input that are already shorter may not be split.
 	split_ends (bool): Prevent the last segment being very short by combining it with the second last segment then splitting that segment in half
 	km (bool):         Start and End columns are measured in kilometres.
+	n_jobs (int):      Native threads; see `pyroads.set_num_threads`.
 
 	Returns:
 		(DataFrame) new dataframe with the same columns as the input, but with additional repeated rows such that the segmentation length now no longer than `max_segment`.
@@ -85,7 +88,12 @@ def make_segments(
 	names = [name for pair in zip(starts, ends) for name in pair]
 	try:
 		source, columns, start_end = native.make_segments_frame(
-			frames.table(kind, frames.measure_columns(kind, data, names)), rows, float(max_segment), split_ends, km
+			frames.table(kind, frames.measure_columns(kind, data, names)),
+			rows,
+			float(max_segment),
+			split_ends,
+			km,
+			_threads.resolve(n_jobs),
 		)
 	except ValueError as error:
 		if str(error) == "not finite":

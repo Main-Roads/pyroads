@@ -7,6 +7,8 @@ from deprecated import deprecated
 
 import pandas as pd
 
+from pyroads import _threads
+
 PerformanceMetrics = Dict[str, float]
 PerformanceCallback = Callable[[str, PerformanceMetrics], None]
 
@@ -241,8 +243,9 @@ def on_slk_intervals(
             implementation was removed in pyroads 0.10, and both values use the
             native merge. The argument will be removed in pyroads 1.0.
         verbose: If True, prints diagnostic messages.
-        n_jobs: Number of native worker threads. Defaults to the global pool,
-            sized by ``RAYON_NUM_THREADS`` or the number of CPUs.
+        n_jobs: Number of native worker threads. Defaults to
+            :func:`pyroads.set_num_threads`, or the global pool sized by
+            ``RAYON_NUM_THREADS`` or the number of CPUs.
 
     Returns:
         A new DataFrame with the same rows as target plus aggregated columns.
@@ -258,8 +261,7 @@ def on_slk_intervals(
             DeprecationWarning,
             stacklevel=2,
         )
-    if n_jobs is not None and (isinstance(n_jobs, bool) or not isinstance(n_jobs, int) or n_jobs < 1):
-        raise ValueError("`n_jobs` must be a positive integer.")
+    n_jobs = _threads.resolve(n_jobs)
 
     if _detect_dataframe_backend(target, data) == "polars":
         from ._polars_merge import merge_polars

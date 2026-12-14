@@ -1,6 +1,6 @@
 """Shared driver for the MCV and SHS homogeneous segmentation methods."""
 
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Optional
 
 import numpy as np
 import numpy.typing as npt
@@ -8,6 +8,7 @@ import pandas as pd
 
 from ._cumulative_p import cumulative_p
 from ._cumulative_q import cumulative_q
+from pyroads import _threads
 from pyroads._backend import native
 from pyroads._dataframe import supports_pandas_and_polars
 from pyroads.segmenter._util import _native_frames as frames
@@ -22,6 +23,7 @@ def segment_ids_by_iterative_bisection(
     allowed_segment_length_range: Any,
     cumulative_split_statistic: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
     goal: Literal["min", "max"],
+    n_jobs: Optional[int] = None,
 ) -> Any:
     """Bisect the rows, sorted by measure start, until no segment exceeds the maximum length.
 
@@ -56,6 +58,7 @@ def segment_ids_by_iterative_bisection(
         float(max_allowed_length),
         0 if cumulative_split_statistic is cumulative_p else 1,
         0 if goal == "min" else 1,
+        _threads.resolve(n_jobs),
     )
     kept = ids > 0
     if kind == "polars":
