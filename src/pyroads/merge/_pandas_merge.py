@@ -65,9 +65,19 @@ def merge_pandas(
     for action, values in zip(categorical_actions, categorical_results):
         output_data[action.rename] = values
 
-    result = target.copy(deep=int(pd.__version__.split(".")[0]) < 3)
-    for action in column_actions:
-        result[action.rename] = pd.Series(output_data[action.rename], index=target.index, copy=False)
+    copy_on_write = int(pd.__version__.split(".")[0]) >= 3
+    # Batch inserts on pandas 3. Concat can discard attrs or coerce an
+    # explicit object column index, so preserve the original path for those.
+    if copy_on_write and len(column_actions) > 1 and isinstance(target.columns.dtype, pd.StringDtype) and not target.attrs:
+        additions = pd.DataFrame(
+            {action.rename: output_data[action.rename] for action in column_actions}, index=target.index, copy=False
+        )
+        additions.columns.name = target.columns.name
+        result = pd.concat([target, additions], axis=1)
+    else:
+        result = target.copy(deep=not copy_on_write)
+        for action in column_actions:
+            result[action.rename] = pd.Series(output_data[action.rename], index=target.index, copy=False)
 
     elapsed = time.perf_counter() - start_time
     if verbose:
