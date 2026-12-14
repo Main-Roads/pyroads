@@ -63,6 +63,35 @@ def test_summary_without_valid_values_is_null_and_arithmetic_nan_stays():
     assert result[2] == 4.0
 
 
+def test_nan_only_summary_has_no_valid_operands():
+    data = pl.DataFrame({"road": ["A"], "s": [0.0], "e": [1.0], "v": [math.nan]})
+    result = reshape.get_segments(data, id_vars=["road"], start="s", end="e",
+                                  summarise={"v": ["mean", "max", "count", "size", "sum"]})
+    assert result.row(0)[-5:] == (None, None, 0, 1, 0.0)
+
+
+def test_callback_masks_are_independent_on_stretched_input():
+    def missing(values):
+        return None
+
+    def valid(values):
+        return values.iloc[0]
+
+    data = pl.DataFrame({"road": ["A"], "point": [0.0], "v": [2.0], "w": [3.0]})
+    result = reshape.get_segments(data, id_vars="road", SLK="point", segment_size=1,
+                                  summarise={"v": [missing, valid], "w": valid})
+    assert result.row(0)[-3:] == (None, 2.0, 3.0)
+
+
+def test_stretched_values_keep_null_nan_and_user_mask_names():
+    name = "__pyroads_null__v"
+    data = pl.DataFrame({"road": ["A", "A"], "point": [0.0, 1.0], "v": [None, math.nan], name: [1, 1]})
+    result = reshape.get_segments(data, id_vars="road", SLK="point", segment_size=1, split_at=True, summarise=False)
+    assert result["v"][0] is None and math.isnan(result["v"][1])
+    assert result[name].to_list() == [1, 1]
+    assert result["segment_id"].n_unique() == 1
+
+
 def test_interval_merge_summary_without_matches_is_null():
     left = pl.DataFrame({"road": ["A"] * 3, "s": [0.0, 1.0, 2.0], "e": [1.0, 2.0, 3.0]})
     right = pl.DataFrame({"road": ["A"], "s": [0.0], "e": [1.0], "v": [5.0]})
