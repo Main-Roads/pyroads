@@ -173,6 +173,19 @@ pub(crate) struct Codes {
 }
 
 fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>, String> {
+    Ok(encode_parts_with_uniques(parts, nan_is_missing)?.map(|(codes, _)| codes))
+}
+
+/// The distinct values behind the codes of [`encode_parts`], indexed by code.
+enum Uniques<'a> {
+    Text(Vec<&'a str>),
+    Numbers { keys: Vec<u64>, as_float: bool },
+}
+
+fn encode_parts_with_uniques<'a>(
+    parts: &[&'a Column],
+    nan_is_missing: bool,
+) -> Result<Option<(Codes, Uniques<'a>)>, String> {
     let kinds = parts
         .iter()
         .map(|part| kind_of(&part.data_type))
@@ -192,8 +205,9 @@ fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>
         parts: Vec::with_capacity(parts.len()),
         first_seen: Vec::new(),
     };
-    if text {
+    let uniques = if text {
         let mut map: HashMap<&str, u32> = HashMap::new();
+        let mut uniques = Vec::new();
         for (index, part) in parts.iter().enumerate() {
             let mut out = Vec::with_capacity(part.len());
             for chunk in &part.chunks {
@@ -205,6 +219,7 @@ fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>
                             let next = map.len() as u32;
                             *map.entry(value).or_insert_with(|| {
                                 codes.first_seen.push((index, row));
+                                uniques.push(value);
                                 next
                             })
                         }
@@ -213,9 +228,11 @@ fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>
             }
             codes.parts.push(out);
         }
+        Uniques::Text(uniques)
     } else {
         let as_float = typed.contains(&Kind::Float);
         let mut map: HashMap<u64, u32> = HashMap::new();
+        let mut keys = Vec::new();
         for (index, part) in parts.iter().enumerate() {
             let mut out = Vec::with_capacity(part.len());
             for chunk in &part.chunks {
@@ -227,6 +244,7 @@ fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>
                             let next = map.len() as u32;
                             *map.entry(value).or_insert_with(|| {
                                 codes.first_seen.push((index, row));
+                                keys.push(value);
                                 next
                             })
                         }
@@ -235,8 +253,212 @@ fn encode_parts(parts: &[&Column], nan_is_missing: bool) -> Result<Option<Codes>
             }
             codes.parts.push(out);
         }
+        Uniques::Numbers { keys, as_float }
+    };
+    Ok(Some((codes, uniques)))
+}
+
+/// Codes numbered in sorted value order, shared by several parts.
+pub(crate) struct Ranks {
+    /// One code per row of each part; [`NONE`] for a missing value.
+    pub parts: Vec<Vec<u32>>,
+    /// The number of distinct values.
+    pub n: u32,
+}
+
+/// The dictionary positions of a column's values when every part is
+/// dictionary encoded with the same dictionary (pandas `category`, Polars
+/// `Categorical`): such columns sort by category order, not by value.
+fn dictionary_order(parts: &[&Column]) -> Option<Vec<arrow_array::ArrayRef>> {
+    let mut dictionaries: Vec<arrow_array::ArrayRef> = Vec::new();
+    for part in parts {
+        if !matches!(part.data_type, DataType::Dictionary(..)) {
+            return None;
+        }
+        for chunk in &part.chunks {
+            let values = chunk.as_any_dictionary().values().clone();
+            match dictionaries.first() {
+                Some(first) if first.as_ref() != values.as_ref() => return None,
+                Some(_) => {}
+                None => dictionaries.push(values),
+            }
+        }
     }
-    Ok(Some(codes))
+    Some(dictionaries)
+}
+
+/// Codes of one column, split over several parts, numbered in the order
+/// `pandas.factorize(sort=True)` and `groupby(sort=True)` use: text by code
+/// point, numbers by value, categories by category order. Returns `None`
+/// when text and numbers are mixed, which do not compare.
+///
+/// Unsigned integers above `i64::MAX` are not ordered correctly.
+pub(crate) fn sorted_codes(
+    parts: &[&Column],
+    nan_is_missing: bool,
+) -> Result<Option<Ranks>, String> {
+    let Some((codes, uniques)) = encode_parts_with_uniques(parts, nan_is_missing)? else {
+        return Ok(None);
+    };
+    let n = codes.first_seen.len();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    if let Some(dictionaries) = dictionary_order(parts) {
+        // Rank each value by its position in the shared dictionary.
+        let mut position: Vec<usize> = vec![usize::MAX; n];
+        if let Some(values) = dictionaries.first() {
+            let mut lookup = |code: Option<u32>, at: usize| {
+                if let Some(code) = code
+                    && position[code as usize] == usize::MAX
+                {
+                    position[code as usize] = at;
+                }
+            };
+            match &uniques {
+                Uniques::Text(texts) => {
+                    let index: HashMap<&str, u32> = texts
+                        .iter()
+                        .enumerate()
+                        .map(|(c, &t)| (t, c as u32))
+                        .collect();
+                    let mut at = 0;
+                    visit_text(values.as_ref(), &mut |value| {
+                        lookup(value.and_then(|value| index.get(value).copied()), at);
+                        at += 1;
+                    });
+                }
+                Uniques::Numbers { keys, as_float } => {
+                    let index: HashMap<u64, u32> = keys
+                        .iter()
+                        .enumerate()
+                        .map(|(c, &k)| (k, c as u32))
+                        .collect();
+                    let mut at = 0;
+                    visit_numbers(values.as_ref(), *as_float, nan_is_missing, &mut |value| {
+                        lookup(value.and_then(|value| index.get(&value).copied()), at);
+                        at += 1;
+                    });
+                }
+            }
+        }
+        order.sort_unstable_by_key(|&code| position[code as usize]);
+    } else {
+        match &uniques {
+            Uniques::Text(texts) => {
+                order.sort_unstable_by(|&a, &b| texts[a as usize].cmp(texts[b as usize]))
+            }
+            Uniques::Numbers {
+                keys,
+                as_float: true,
+            } => order.sort_unstable_by(|&a, &b| {
+                f64::from_bits(keys[a as usize]).total_cmp(&f64::from_bits(keys[b as usize]))
+            }),
+            Uniques::Numbers {
+                keys,
+                as_float: false,
+            } => order.sort_unstable_by_key(|&code| keys[code as usize] as i64),
+        }
+    }
+    let mut rank = vec![0_u32; n];
+    for (position, &code) in order.iter().enumerate() {
+        rank[code as usize] = position as u32;
+    }
+    let parts = codes
+        .parts
+        .into_iter()
+        .map(|part| {
+            part.into_iter()
+                .map(|code| {
+                    if code == NONE {
+                        NONE
+                    } else {
+                        rank[code as usize]
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Ok(Some(Ranks { parts, n: n as u32 }))
+}
+
+/// How [`combine_ranks`] treats a missing value in one column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingRank {
+    /// The combined code is missing ([`NONE`]), as `groupby` drops the row.
+    Drop,
+    /// The value sorts after every other, as `sort_values` puts NaN last.
+    Last,
+    /// Like `Last`, with the other values in descending order.
+    LastDescending,
+}
+
+/// Codes of the rows ordered lexicographically by several columns' sorted
+/// codes (first column most significant), and an upper bound on them. With
+/// more than one column the codes are dense.
+pub(crate) fn combine_ranks(columns: &[(&[u32], u32)], missing: MissingRank) -> (Vec<u32>, u32) {
+    let rows = columns.first().map_or(0, |(codes, _)| codes.len());
+    let mapped = |codes: &[u32], n: u32| -> (Vec<u32>, u64) {
+        let values = codes
+            .iter()
+            .map(|&code| match (code == NONE, missing) {
+                (true, MissingRank::Drop) => NONE,
+                (true, _) => n,
+                (false, MissingRank::LastDescending) => n - 1 - code,
+                (false, _) => code,
+            })
+            .collect();
+        let width = if missing == MissingRank::Drop {
+            n
+        } else {
+            n + 1
+        };
+        (values, width as u64)
+    };
+    let Some(((first, n_first), rest)) = columns.split_first() else {
+        return (Vec::new(), 0);
+    };
+    let (mut combined, mut n) = mapped(first, *n_first);
+    for (codes, n_codes) in rest {
+        let (next, width) = mapped(codes, *n_codes);
+        let compound = |current: u32, value: u32| -> Option<u64> {
+            (current != NONE && value != NONE).then(|| current as u64 * width + value as u64)
+        };
+        let span = n * width;
+        if span <= (4 * rows as u64).max(1 << 20) {
+            // Few possible combinations: mark the ones present, then number them.
+            let mut dense = vec![u32::MAX; span as usize];
+            for (&current, &value) in combined.iter().zip(&next) {
+                if let Some(key) = compound(current, value) {
+                    dense[key as usize] = 0;
+                }
+            }
+            let mut count = 0_u32;
+            for slot in dense.iter_mut() {
+                if *slot == 0 {
+                    *slot = count;
+                    count += 1;
+                }
+            }
+            for (current, &value) in combined.iter_mut().zip(&next) {
+                *current = compound(*current, value).map_or(NONE, |key| dense[key as usize]);
+            }
+            n = count as u64;
+        } else {
+            let mut keys: Vec<u64> = combined
+                .iter()
+                .zip(&next)
+                .filter_map(|(&current, &value)| compound(current, value))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for (current, &value) in combined.iter_mut().zip(&next) {
+                *current = compound(*current, value).map_or(NONE, |key| {
+                    keys.binary_search(&key).expect("every key was collected") as u32
+                });
+            }
+            n = keys.len() as u64;
+        }
+    }
+    (combined, n as u32)
 }
 
 /// Codes for one column, numbered in order of first appearance.
@@ -477,6 +699,55 @@ mod tests {
         let codes = factorize(&values, true).unwrap();
         assert_eq!(codes.parts[0], vec![0, NONE, 1, 0]);
         assert_eq!(codes.first_seen, vec![(0, 0), (0, 2)]);
+    }
+
+    #[test]
+    fn sorted_codes_follow_value_order_across_parts() {
+        let first = column(vec![Arc::new(StringArray::from(vec![
+            Some("b"),
+            None,
+            Some("a"),
+        ]))]);
+        let second = column(vec![Arc::new(StringViewArray::from(vec!["c", "a"]))]);
+        let ranks = sorted_codes(&[&first, &second], true).unwrap().unwrap();
+        assert_eq!(ranks.parts, vec![vec![1, NONE, 0], vec![2, 0]]);
+        let numbers = column(vec![Arc::new(Float64Array::from(vec![
+            2.5,
+            -1.0,
+            f64::NAN,
+            10.0,
+        ]))]);
+        let ranks = sorted_codes(&[&numbers], true).unwrap().unwrap();
+        assert_eq!(ranks.parts[0], vec![1, 0, NONE, 2]);
+    }
+
+    #[test]
+    fn categories_sort_by_category_order() {
+        let keys = arrow_array::Int8Array::from(vec![0, 1, 0]);
+        let values = Arc::new(StringArray::from(vec!["z", "a"]));
+        let dictionary = DictionaryArray::try_new(keys, values).unwrap();
+        let ranks = sorted_codes(&[&column(vec![Arc::new(dictionary)])], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ranks.parts[0], vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn combined_ranks_are_lexicographic_with_missing_dropped_or_last() {
+        let road = [1, 0, 1, 0];
+        let side = [0, 1, NONE, 0];
+        let columns = [(&road[..], 2), (&side[..], 2)];
+        assert_eq!(
+            combine_ranks(&columns, MissingRank::Drop).0,
+            vec![2, 1, NONE, 0]
+        );
+        assert_eq!(
+            combine_ranks(&columns, MissingRank::Last).0,
+            vec![2, 1, 3, 0]
+        );
+        let (descending, _) = combine_ranks(&columns, MissingRank::LastDescending);
+        // Road 0 (descending 1) sorts after road 1 (descending 0).
+        assert_eq!(descending, vec![0, 2, 1, 3]);
     }
 
     #[test]
