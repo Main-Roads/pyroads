@@ -73,8 +73,12 @@ def _text_kind(arrow_or_dtype: Any, kind: str) -> Optional[str]:
     return "number"
 
 
-def _sorted_codes(frames: Sequence[Any], name: str) -> np.ndarray:
-    """Codes of a column over several frames in pandas' sorted order (-1 for missing)."""
+def _sorted_codes(frames: Sequence[Any], name: str, strict: bool = False) -> np.ndarray:
+    """Codes of a column over several frames in pandas' sorted order (-1 for missing).
+
+    Values pandas cannot sort are numbered by first appearance, or raise
+    ``TypeError`` with ``strict``.
+    """
     values = pd.concat(
         [frame[name] if isinstance(frame, pd.DataFrame) else frame[name].to_pandas() for frame in frames],
         ignore_index=True,
@@ -82,16 +86,19 @@ def _sorted_codes(frames: Sequence[Any], name: str) -> np.ndarray:
     try:
         codes, _ = pd.factorize(values, sort=True)
     except TypeError:
+        if strict:
+            raise
         codes, _ = pd.factorize(values)
     return np.asarray(codes, dtype=np.int64)
 
 
-def key_columns(kind: str, frames: Sequence[Any], names: Sequence[str]) -> List[List[Any]]:
+def key_columns(kind: str, frames: Sequence[Any], names: Sequence[str], strict: bool = False) -> List[List[Any]]:
     """For each frame, its key columns ready for a native table.
 
     The native encoder numbers keys in sorted order. Columns it cannot read
     (dates, mixed objects, ...) or that hold text in one frame and numbers in
-    another are first numbered by pandas' own sorted factorize.
+    another are first numbered by pandas' own sorted factorize; with
+    ``strict``, values it cannot sort raise ``TypeError``.
     """
     per_frame: List[List[Any]] = [[] for _ in frames]
     for name in names:
@@ -99,12 +106,14 @@ def key_columns(kind: str, frames: Sequence[Any], names: Sequence[str]) -> List[
             arrays = [_edge.encodable_or_none(_edge.pandas_arrow(frame[name])) for frame in frames]
             kinds = [None if array is None else _text_kind(array.type, kind) for array in arrays]
         else:
-            arrays = [frame[name] for frame in frames]
+            # Polars sorts categories by value (and 0.9.1 compared them as
+            # text), unlike pandas, which uses the category order.
+            arrays = [_polars_key(frame[name]) for frame in frames]
             arrays = [array if _edge.polars_encodable(array.dtype) else None for array in arrays]
             kinds = [None if array is None else _text_kind(array.dtype, kind) for array in arrays]
         mixed = len({k for k in kinds if k is not None}) > 1
         if mixed or any(array is None for array in arrays):
-            codes = _sorted_codes(frames, name)
+            codes = _sorted_codes(frames, name, strict)
             arrays, start = [], 0
             for frame in frames:
                 part = _edge.masked_codes(codes[start : start + len(frame)])
@@ -113,6 +122,14 @@ def key_columns(kind: str, frames: Sequence[Any], names: Sequence[str]) -> List[
         for columns, array in zip(per_frame, arrays):
             columns.append(array)
     return per_frame
+
+
+def _polars_key(series: Any) -> Any:
+    import polars as pl
+
+    if isinstance(series.dtype, (pl.Categorical, pl.Enum)):
+        return series.cast(pl.String)
+    return series
 
 
 def _polars_series(array: Any) -> Any:
