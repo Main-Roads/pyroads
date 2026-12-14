@@ -1,5 +1,7 @@
 //! Rows prepared for homogeneous segmentation (MCV and SHS).
 
+use std::borrow::Cow;
+
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -15,11 +17,11 @@ fn round10(value: f64) -> f64 {
 }
 
 /// The rows of a frame without missing variables. Keep the Arrow owners
-/// alive until we know whether bisection needs a dense variable matrix.
+/// alive so bisection can borrow already ordered variables.
 #[pyclass(frozen, module = "pyroads._native")]
 pub(crate) struct HomogeneousRows {
     variables: Vec<arrow_io::Column>,
-    lengths: Vec<f64>,
+    lengths: Option<Vec<f64>>,
     /// Lengths in units of 1e-10 as a prefix sum, when they are all finite
     /// and small enough to add exactly.
     length_units: Option<Vec<i64>>,
@@ -70,7 +72,7 @@ pub(crate) fn homogeneous_rows<'py>(
         {
             return Ok(HomogeneousRows {
                 variables: Vec::new(),
-                lengths: Vec::new(),
+                lengths: None,
                 length_units: None,
                 order,
                 n_input,
@@ -106,7 +108,7 @@ pub(crate) fn homogeneous_rows<'py>(
         });
         Ok(HomogeneousRows {
             variables: variable_columns,
-            lengths,
+            lengths: Some(lengths),
             length_units,
             order,
             n_input,
@@ -118,9 +120,9 @@ pub(crate) fn homogeneous_rows<'py>(
 
 #[pymethods]
 impl HomogeneousRows {
-    /// Lengths of the kept rows in sorted order, rounded to 10 decimals.
-    fn lengths<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.lengths)
+    /// None when automatic bounds already guarantee a single segment.
+    fn lengths<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.lengths.as_deref().map(|v| PyArray1::from_slice(py, v))
     }
 
     /// Whether `segment_ids` reproduces the pandas implementation for these rows.
@@ -143,24 +145,24 @@ impl HomogeneousRows {
         goal: i64,
         n_threads: usize,
     ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-        let n_rows = self.lengths.len();
-        let splits = match (&self.length_units, split && n_rows >= 2) {
-            (Some(length_units), true) => py
+        let n_rows = self.order.len();
+        let splits = match (&self.lengths, &self.length_units, split && n_rows >= 2) {
+            (Some(lengths), Some(length_units), true) => py
                 .detach(|| {
                     with_threads(n_threads, || -> Result<_, String> {
-                        let mut variables = Vec::with_capacity(self.variables.len() * n_rows);
+                        let mut variables = Vec::with_capacity(self.variables.len());
                         let in_order = n_rows == self.n_input && self.order.is_sorted();
                         for column in &self.variables {
                             let values = encode::as_f64(column)?;
-                            if in_order {
-                                variables.extend_from_slice(&values);
+                            variables.push(if in_order {
+                                values
                             } else {
-                                variables.extend(self.order.iter().map(|&row| values[row]));
-                            }
+                                Cow::Owned(self.order.iter().map(|&row| values[row]).collect())
+                            });
                         }
                         let splitter = HomogeneousSplitter {
                             variables: &variables,
-                            lengths: &self.lengths,
+                            lengths,
                             length_units,
                             minimum_segment_length,
                             maximum_segment_length,
@@ -175,7 +177,7 @@ impl HomogeneousRows {
                 })
                 .map_err(value_error)?
                 .map_err(value_error)?,
-            (None, true) => return Err(value_error("these rows need the pandas implementation")),
+            (_, _, true) => return Err(value_error("these rows need the pandas implementation")),
             _ => Vec::new(),
         };
         let mut ids = vec![0_i64; self.n_input];
@@ -377,17 +379,6 @@ fn add_cumulative_statistic(
     }
 }
 
-/// Rows of a row-major `(n_rows, n_values)` matrix, restricted to `start..end`.
-fn matrix_rows(values: &[f64], n_values: usize, start: usize, end: usize) -> Vec<&[f64]> {
-    if n_values == 0 {
-        return Vec::new();
-    }
-    values
-        .chunks(n_values)
-        .map(|row| &row[start..end])
-        .collect()
-}
-
 /// With nonnegative lengths, the valid neighbourhoods form one interval.
 /// Stop summing at each edge as soon as it clears the threshold, preserving
 /// the direction of floating-point addition used by the cumulative mask.
@@ -411,8 +402,8 @@ fn split_range(lengths: &[f64], minimum: f64) -> Option<std::ops::Range<usize>> 
 /// Positions where the mean P (`q_statistic == false`) or Q statistic over
 /// all variables is smallest (or largest when `maximize`), considering only
 /// splits that leave more than the minimum length on both sides.
-fn optimal_bisection_positions(
-    rows: &[&[f64]],
+fn optimal_bisection_positions<'a>(
+    rows: impl ExactSizeIterator<Item = &'a [f64]>,
     lengths: &[f64],
     minimum_segment_length: f64,
     q_statistic: bool,
@@ -462,6 +453,7 @@ fn optimal_bisection_positions(
         let objective = &mut scratch.objective;
         objective.clear();
         objective.resize(n_values.saturating_sub(1), 0.0);
+        let n_variables = rows.len() as f64;
         for values in rows {
             add_cumulative_statistic(
                 values,
@@ -471,7 +463,6 @@ fn optimal_bisection_positions(
                 &mut scratch.right_square_sum,
             );
         }
-        let n_variables = rows.len() as f64;
         let mut best = if maximize {
             f64::NEG_INFINITY
         } else {
@@ -498,7 +489,7 @@ fn optimal_bisection_positions(
 
 /// Inputs for bisecting rows until no segment is longer than the maximum.
 struct HomogeneousSplitter<'a> {
-    variables: &'a [f64],
+    variables: &'a [Cow<'a, [f64]>],
     lengths: &'a [f64],
     /// Prefix sums of the row lengths in units of 1e-10.
     length_units: &'a [i64],
@@ -514,9 +505,8 @@ impl HomogeneousSplitter<'_> {
         if end - start < 2 {
             return Vec::new();
         }
-        let rows = matrix_rows(self.variables, self.lengths.len(), start, end);
         optimal_bisection_positions(
-            &rows,
+            self.variables.iter().map(|row| &row[start..end]),
             &self.lengths[start..end],
             self.minimum_segment_length,
             self.q_statistic,
@@ -595,21 +585,28 @@ pub(crate) fn homogeneous_splits<'py>(
     n_threads: usize,
 ) -> PyResult<Py<PyArray1<i64>>> {
     let shape = variables.shape().to_vec();
+    let lengths = lengths.as_slice()?;
+    let length_units = length_units.as_slice()?;
+    let n_values = lengths.len();
+    if shape.len() != 2 || shape[1] != n_values || length_units.len() != n_values + 1 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "invalid homogeneous segmentation input shapes",
+        ));
+    }
+    let rows: Vec<_> = variables
+        .as_slice()?
+        .chunks(n_values.max(1))
+        .map(Cow::Borrowed)
+        .collect();
     let splitter = HomogeneousSplitter {
-        variables: variables.as_slice()?,
-        lengths: lengths.as_slice()?,
-        length_units: length_units.as_slice()?,
+        variables: &rows,
+        lengths,
+        length_units,
         minimum_segment_length,
         maximum_segment_length,
         q_statistic: statistic == 1,
         maximize: goal != 0,
     };
-    let n_values = splitter.lengths.len();
-    if shape.len() != 2 || shape[1] != n_values || splitter.length_units.len() != n_values + 1 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "invalid homogeneous segmentation input shapes",
-        ));
-    }
     let splits = py
         .detach(|| {
             with_threads(n_threads, || {
@@ -641,9 +638,8 @@ pub(crate) fn optimal_bisections_pq_full<'py>(
         ));
     }
 
-    let rows = matrix_rows(variables, lengths.len(), 0, lengths.len());
     let result: Vec<i64> = optimal_bisection_positions(
-        &rows,
+        variables.chunks(lengths.len()),
         lengths,
         minimum_segment_length,
         statistic == 1,
@@ -690,7 +686,7 @@ mod tests {
                 Some(*total)
             }))
             .collect();
-        let variables = vec![1.0, 2.0, 3.0, 4.0];
+        let variables = [Cow::Owned(vec![1.0, 2.0, 3.0, 4.0])];
         for maximize in [false, true] {
             let splitter = HomogeneousSplitter {
                 variables: &variables,

@@ -50,6 +50,17 @@ def test_single_segment_keeps_the_input_index(method):
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_automatic_limits_preserve_missing_rows_and_tied_starts(method):
+    data = _data(8).sample(frac=1, random_state=2)
+    data.loc[1, "value"] = np.nan
+    data.loc[2, "from"] = data.loc[3, "from"]
+    ids = method(data, ("from", "to"), ["value"], None)
+    assert ids.index.equals(data.index)
+    assert ids.isna().equals(data["value"].isna())
+    assert ids.dropna().tolist() == [1] * 7
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_row_longer_than_maximum_does_not_loop_forever(method):
     data = pd.DataFrame({"from": [0.0, 0.1, 0.2, 10.2], "to": [0.1, 0.2, 10.2, 10.3], "value": [1.0, 2.0, 3.0, 4.0]})
     result = method(data, ("from", "to"), ["value"], (0.05, 1.0))
