@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 KEEP_VALUE = {"size", "count", "nunique", "sum"}
-_MASK_PREFIX = "__pyroads_null__"
+_MASK_PREFIX = f"__pyroads_null_{uuid.uuid4().hex}_"
 
 
 def hidden_name(tag: str) -> str:
@@ -27,13 +27,18 @@ def hidden_name(tag: str) -> str:
 
 
 def add_indicators(frame: Any, columns: List[str]) -> tuple[Any, Dict[str, str]]:
-    """Add a 1.0/0.0 non-null indicator for each of ``columns`` in a Polars frame."""
+    """Count usable operands, excluding both nulls and skipped floating NaNs."""
     import polars as pl
 
     validity = {column: hidden_name("valid") for column in columns if column in frame.columns}
-    frame = frame.with_columns(
-        pl.col(column).is_not_null().cast(pl.Float64).alias(name) for column, name in validity.items()
-    )
+    schema = frame.schema
+    indicators = []
+    for column, name in validity.items():
+        valid = pl.col(column).is_not_null()
+        if schema[column].is_float():
+            valid &= pl.col(column).is_not_nan()
+        indicators.append(valid.cast(pl.Float64).alias(name))
+    frame = frame.with_columns(indicators)
     return frame, validity
 
 
@@ -43,7 +48,7 @@ class Summary:
     def __init__(self, summarise: Dict[str, Any], validity: Dict[str, str]):
         self.validity = validity
         self.position = hidden_name("row")
-        self.missing_rows: Set[Any] = set()
+        self.missing_rows: Dict[Callable, Set[Any]] = {}
         self.summarise = {column: self._wrap(column, spec) for column, spec in summarise.items()}
 
     def _wrap(self, column: str, spec: Any) -> Any:
@@ -61,10 +66,11 @@ class Summary:
         def wrapped(values: pd.Series) -> Any:
             result = function(values)
             if result is None or result is pd.NA:
-                self.missing_rows.add(values.index[0])
+                self.missing_rows[wrapped].add(values.index[0])
                 return np.nan
             return result
 
+        self.missing_rows[wrapped] = set()
         return wrapped
 
     def aggregations(self) -> Dict[str, Any]:
@@ -89,7 +95,7 @@ class Summary:
                         continue
                     invalid = valid_count == 0
                 else:
-                    invalid = first_rows.isin(list(self.missing_rows)).to_numpy()
+                    invalid = first_rows.isin(list(self.missing_rows[spec])).to_numpy()
                 masks["_".join(label)] = invalid
         return result.drop(columns=[*self.validity.values(), self.position], level=0), masks
 

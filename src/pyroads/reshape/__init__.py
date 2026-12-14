@@ -28,6 +28,13 @@ def _summarising(function, frame_arguments, rename=None):
 			if _is_polars_dataframe(frame) and isinstance(summarise, dict):
 				frame, columns = _validity.add_indicators(frame, [column for column in summarise if column not in validity])
 				validity.update(columns)
+			elif _is_polars_dataframe(frame) and summarise is False:
+				# Carried values lose their null bitmap on conversion to numpy.
+				frame = frame.with_columns(
+					frame[column].is_null().alias(_validity.mask_column(column))
+					for column, dtype in frame.schema.items()
+					if dtype.is_float() and frame[column].is_nan().any()
+				)
 			arguments[name] = _to_pandas(frame)
 		arguments["_validity_columns"] = validity or None
 		return _validity.finish(function(**arguments), inputs, rename)

@@ -146,6 +146,9 @@ def get_segments(
 				split_at = [col for col in new_data.columns if col not in id_vars + SLKs + list(summarise.keys())]
 			if _validity_columns:
 				split_at = [col for col in split_at if col not in _validity_columns.values()]
+			if summarise is False:
+				masks = _validity.mask_targets(new_data)
+				split_at = [col for col in split_at if col not in masks]
 	# If split_at is False, the variable is an empty list
 	else:
 		split_at = []
