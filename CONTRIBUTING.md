@@ -9,14 +9,14 @@ straight to a pull request.
 ## Development setup
 
 ```bash
-uv sync
+uv sync --extra dev --extra polars
 uv run pytest
 uv run ruff check src
 uv run pyright src
 ```
 
-The package supports Python 3.10 and newer. Numba is installed as a required
-dependency because it is used by the default implementation. Ruff checks
+The package supports Python 3.10 and newer. Source builds require a Rust
+toolchain for the native extension. Ruff checks
 Python style and likely errors; Pyright checks type consistency. Both are
 included in the development dependencies.
 
@@ -38,8 +38,8 @@ uv run pre-commit run --all-files
 - Keep public APIs and existing behavior stable unless the change is
   intentional and documented.
 - Add or update focused tests with every behavior change.
-- Benchmark changes to interval merging or segmentation using the examples in
-  `examples/`.
+- Benchmark changes to interval merging or segmentation with `benchmarks/run.py`
+  on an optimised build. Use `--save` and `--compare` on the same host.
 - Keep changes scoped and avoid committing generated caches or local files.
 - Update `README.md` or `CHANGELOG.md` when a change affects users.
 
