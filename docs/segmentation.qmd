@@ -1,0 +1,203 @@
+---
+title: "Segment a road network"
+sidebar-title: "Splits and cross-sections"
+---
+
+`pyroads.segmenter` answers three different questions: where existing
+rows stop being continuous, where to introduce new boundaries, and which
+assets are present side by side. Use the [merge API](merge.qmd) instead
+when you want values attached to unchanged target rows.
+
+## Check the input
+
+```python
+import numpy as np
+import pandas as pd
+from pyroads import segmenter as seg
+
+slk = ("s", "e")
+true = ("a", "b")
+road = pd.DataFrame({
+    "road": ["H001"] * 3,
+    "surface": ["AC", "AC", "AC"],
+    "s": [0.0, 0.1, 0.2], "e": [0.1, 0.2, 0.3],
+    "a": [0.0, 0.1, 0.25], "b": [0.1, 0.2, 0.35],
+})
+for measure in (slk, true):
+    seg.check_linear_index(road[list(measure)])
+    seg.check_linear_index_is_ordered_and_disjoint(road, measure, ["road"])
+```
+
+The rows touch in SLK but have a 50 m gap in true distance. A gap does
+not make intervals invalid.
+
+| Function | Success | Checks |
+|---|---|---|
+| `check_linear_index(measure)` | Returns `None` | Exactly two numeric columns, no missing, reversed or zero-length intervals. Pass a two-column **frame**. |
+| `check_linear_index_is_ordered_and_disjoint(df, measure, categories)` | Returns `None` | Within each complete category key, both columns increase monotonically and each start is at or after the previous end. Pass a **pair of names**. |
+| `check_no_reversed_segments(df, measure)` | Boolean | Start is no greater than end. This alone permits zero length. |
+| `check_monotonically_increasing_segments(df, categories, measure)` | Boolean | Successive intervals do not run back into the previous interval in each group. |
+
+The first two functions raise on failure. Group checks use existing row
+order, not an implicit sort. Sort by keys and start before checking an
+ordered network. Check missing group keys separately: the ordered and
+disjoint check omits them. Use one key per independently measured path;
+parallel lanes can legitimately overlap along the road.
+
+## Label discontinuities {#discontinuities}
+
+```python
+keys = ["road", "surface"]
+by_slk = seg.segment_by_categories_and_slk_discontinuities(
+    road, categories=keys, measure_slk=slk,
+)
+by_both = seg.segment_by_categories_and_slk_true_discontinuities(
+    road, categories=keys, measure_slk=slk, measure_true=true,
+)
+assert by_slk.tolist() == [0, 0, 0]
+assert by_both.tolist() == [0, 0, 1]
+labelled = road.assign(run=by_both)
+```
+
+Rows are ordered by category and then by the chosen start (true start
+when both measures are supplied). The first ID is zero. The ID increases
+when a key changes, a key is missing on either side, or the previous end
+and current start disagree after rounding to three decimal places on
+**either required measure**. A gap and an overlap can both trigger a break;
+labelling does not repair either.
+
+For unsorted pandas input, the returned Series is in the computed order
+with the original index labels. Assign it by index, as above, rather than
+assigning `.to_numpy()` by position. Use unique labels. Polars returns IDs
+in input order. pandas categorical keys follow category order; Polars
+categorical keys are compared by their string values. The numeric ID is a
+run label for this call, not a persistent road identifier.
+
+## Cut continuous runs to a target length {#split-runs}
+
+`linspace_steps(measure_from, measure_to, multiples, minimum_length=0.0)`
+returns a NumPy array of **boundaries**. Use a positive step in the same
+units as the input. Interior boundaries favour multiples of the step,
+rather than multiples measured from the start of each source row.
+
+```python
+edges = seg.linspace_steps(0.08, 0.36, multiples=0.1, minimum_length=0.03)
+np.testing.assert_allclose(edges, [0.08, 0.2, 0.3, 0.36])
+print(list(zip(edges[:-1], edges[1:])))
+```
+
+The initial 20 m stub would be shorter than 30 m, so the first piece
+extends to 0.2. It is now 120 m. A minimum-end rule can make a piece
+**longer than the nominal maximum**.
+
+```python
+pieces = seg.split_rows_by_category_to_max_segment_length(
+    data=road,
+    measure_slk=slk,
+    measure_true=true,
+    categories=keys,
+    max_segment_length=0.1,
+    min_segment_length=0.0,
+)
+print(pieces.reset_index())
+```
+
+The function first finds continuous runs by both measures. Within a run
+it uses SLK multiples if the two spans are equal and true-distance
+multiples otherwise. It maps the other measure linearly between the run
+endpoints, rounded to three decimals. Provide distinct column names for
+the two pairs. When SLK and true distance genuinely coincide, make
+explicit copies under different names.
+
+The pandas result has category and `segment_index` index levels. The
+index identifies the **parent run**, so several pieces may share it.
+Polars exposes these as columns. Remaining attributes come from the
+source row with the greatest true-distance overlap; this is **not**
+`KeepLongest()` pooling or a weighted average. Include any attribute
+that must not change within a piece in `categories`. Rows with a missing
+group key are excluded from this split.
+
+## Overlay two segmentations {#overlay}
+
+Suppose a work package spans 0 to 1 km and a treatment spans 0.5 to
+2 km. A target-preserving merge would give one work-package row. An
+overlay instead gives three pieces and retains the treatment-only part.
+
+```python
+def layer(start, end):
+    return pd.DataFrame({
+        "road": ["H001"], "s": [start], "e": [end],
+        "a": [start], "b": [end],
+    })
+
+work = layer(0.0, 1.0)
+treatment = layer(0.5, 2.0)
+overlay = seg.split_rows_by_segmentation(
+    original_segmentation=work,
+    additional_segmentation=treatment,
+    categories=["road"],
+    measure_slk=slk,
+    measure_true=true,
+    name_original_index="work_pos",
+    name_additional_index="treatment_pos",
+)
+assert overlay["s"].tolist() == [0.0, 0.5, 1.0]
+assert overlay["work_pos"].isna().tolist() == [False, False, True]
+```
+
+| Start | End | `work_pos` | `treatment_pos` |
+|---:|---:|---:|---:|
+| 0.0 | 0.5 | 0 | missing |
+| 0.5 | 1.0 | 0 | 0 |
+| 1.0 | 2.0 | missing | 0 |
+
+The sweep works in true distance. Inputs must be ordered and internally
+disjoint in that measure within each group. It emits pieces with positive
+extent in both measures where at least one side is present. A gap on
+both sides is not emitted. `relax_slk_checks=True` relaxes SLK validation
+on the **additional** side only; it does not fix overlapping true ranges.
+
+Use fresh zero-based pandas indexes (`reset_index(drop=True)`) on both
+inputs. Preserve old labels in columns first if needed. The two output
+columns are **positions**, stored as floats to allow missing values. Mask
+unmatched pieces before using the remaining integers with `.iloc`.
+
+## Find cross-sections {#cross-sections}
+
+Use `group_categories` for the shared longitudinal path and
+`cross_section_categories` for parallel members such as lanes. The
+section boundaries describe changes in the set of active members.
+
+```python
+lanes = pd.DataFrame({
+    "road": ["H001", "H001"], "lane": ["L1", "L2"],
+    "s": [0.0, 1.0], "e": [2.0, 3.0],
+    "a": [0.0, 1.0], "b": [2.0, 3.0],
+}, index=[12, 34])
+
+options = dict(group_categories=["road"], cross_section_categories=["lane"],
+               measure_slk=slk, measure_true=true)
+sections, members = seg.cross_sections_normalised(lanes, **options)
+flat = seg.cross_sections(lanes, **options)
+assert len(sections) == 3
+assert len(members) == len(flat) == 4
+assert members["original_index"].tolist() == [12, 12, 34, 34]
+```
+
+| Section | Range | Members |
+|---:|---|---|
+| 0 | 0 to 1 | L1 |
+| 1 | 1 to 2 | L1 and L2 |
+| 2 | 2 to 3 | L2 |
+
+`cross_sections` repeats section measures on each membership row.
+`cross_sections_normalised` returns `(sections, members)` linked by
+`cross_section_number`. Use the first frame to sum road length and the
+second to sum lane exposure: this example has **3 road-km but 4 lane-km**.
+The membership `overlap` is measured in true distance. Unlike overlay,
+`original_index` is a pandas label or a zero-based Polars position.
+
+Rename these outputs with `out_col_name_cross_section_number`,
+`out_col_name_original_index` and `out_col_name_overlap`. Both forms,
+the two discontinuity functions and both dataframe split functions accept
+`n_jobs` for native work.

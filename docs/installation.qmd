@@ -1,0 +1,154 @@
+---
+title: "Install pyroads"
+---
+
+pyroads is distributed through [GitHub Releases](https://github.com/Main-Roads/pyroads/releases),
+not PyPI. You can still use pip: give it a wheel URL, a downloaded `.whl`
+file or a source directory instead of just the package name.
+
+| Choose one method | Best for | Local Rust compiler |
+|---|---|---|
+| [1. Automatic installation](#automatic) | Most users, including Jupyter and Databricks | Not needed |
+| [2. Manual wheel installation](#manual) | Restricted networks or a specific approved file | Not needed |
+| [3. Build from source](#source) | Developers working on the Rust core or unreleased features | Required |
+
+::: {.callout-note}
+## Which version do I need?
+
+This guide targets **v0.10.0**. Methods 1 and 2 use the
+[latest published release](https://github.com/Main-Roads/pyroads/releases/latest).
+If its tag is older than v0.10.0, use [method 3](#source) to try the
+development version described here.
+:::
+
+## 1. Automatic installation (recommended) {#automatic}
+
+Run the following in the environment where you will use pyroads. This
+method needs access to the GitHub API, release downloads and a package
+index for dependencies. It never compiles Rust or silently chooses an
+older release when no wheel matches.
+
+{{< include _install-wheel.md >}}
+
+Continue to [verify the installation](#verify).
+
+## 2. Manual wheel installation {#manual}
+
+1. Open the [latest GitHub release](https://github.com/Main-Roads/pyroads/releases/latest)
+   and expand **Assets**. For a specific approved version, choose its tag
+   from [all releases](https://github.com/Main-Roads/pyroads/releases) instead.
+   Download a `.whl`, not the automatically generated source ZIP or tarball.
+2. Match the operating system and architecture of **the Python environment
+   that will run pyroads**. For a Databricks cluster, this is the cluster,
+   not the laptop running your browser.
+
+| Environment | Look for in the filename |
+|---|---|
+| Windows x86-64 | `win_amd64` |
+| Linux x86-64 with glibc 2.17+ | `manylinux_2_17_x86_64` |
+| Linux ARM64 with glibc 2.17+ | `manylinux_2_17_aarch64` |
+
+3. Check the Python tags. The v0.10.0 build uses `cp310-abi3`:
+   one wheel per platform for regular, GIL-enabled CPython 3.10 and newer,
+   tested through 3.14. If the release has separate Python wheels, match
+   your interpreter exactly (for example `cp312-cp312` for CPython 3.12).
+4. Save **only the selected wheel** in an empty folder. Keep its original
+   filename. Activate your environment and open a terminal in that folder.
+   The command for your platform uses the downloaded filename, so you
+   never need to type the release version.
+
+**Windows (PowerShell)**
+
+```powershell
+python -m pip install (Get-Item .\pyroads-*.whl).FullName
+```
+
+**Linux (Bash)**
+
+```bash
+python -m pip install ./pyroads-*.whl
+```
+
+For optional Polars support, use the exact filename instead of the wildcard
+and append `[polars]` inside the quotes: `python -m pip install "./<filename>.whl[polars]"`.
+
+In a notebook, use `%pip install` with a path visible to the kernel.
+On Databricks, you can upload the wheel to a Unity Catalog volume and use
+the `/Volumes/...` path or install it as a compute library. A local wheel
+includes the Rust extension, **not** every Python dependency. On an isolated
+network, arrange access to an approved package mirror or a directory of
+compatible dependency wheels as well.
+
+## 3. Clone and build from source (developers) {#source}
+
+Cloning retrieves the source, not the compiled extension. Install Git,
+regular CPython 3.10+, [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and a [stable Rust toolchain](https://rustup.rs/) with `cargo` and `rustc`.
+On Windows, install the Visual Studio C++ Build Tools and Windows SDK.
+On Linux, install a C compiler and linker (for example, `build-essential`
+on Ubuntu).
+
+The following checks out the development branch used by this guide.
+For a reproducible build, replace `rust-core` with a published release
+tag and use a Python version supported by that tag.
+
+```bash
+git clone --branch rust-core https://github.com/Main-Roads/pyroads.git
+cd pyroads
+uv sync --extra dev --extra polars
+uv run pytest
+```
+
+`uv sync` creates the project environment and uses Maturin to compile and
+install the extension. If you only want a non-editable installation from
+the checkout, use `python -m pip install ".[polars]"` in an activated
+environment **instead of** the two `uv` commands. The build frontend
+installs Maturin automatically; it does not install Rust.
+
+After changing Rust code, rebuild the extension before testing Python.
+Install the Maturin CLI in the project environment once, then run the
+second command after each native edit:
+
+```bash
+uv pip install "maturin>=1.15,<2"
+uv run --no-sync maturin develop --release --skip-install
+```
+
+Omitting `--release` gives a faster development build. **Do not benchmark
+a debug build.** See [development checks](performance.qmd#development) for
+Rust tests, linting and performance measurements.
+
+## Verify the installation {#verify}
+
+Start a fresh Python session in the target environment (`uv run python`
+for the development checkout), or run this in a notebook after restarting
+the kernel:
+
+```python
+import sys
+import pyroads
+
+print(sys.executable)
+print(pyroads.__version__)
+print(pyroads.backend())
+assert pyroads.backend() == "rust"
+```
+
+Check the interpreter path. For a wheel, the version should match the
+selected GitHub tag without the leading `v`. The v0.10.0 development
+build should print `0.10.0` and `rust` after the path.
+You can now [validate your road data](getting-started.qmd#validate-before-analysis).
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| No matching distribution for `pyroads` | A bare `pip install pyroads` searches a package index. Use a [release wheel](#manual) instead. |
+| No compatible wheel, or pip says the wheel is unsupported | Compare the Python, platform and CPU tags. A `cp313-cp313` wheel will not work on CPython 3.14. Renaming the file will not help. |
+| GitHub reports an HTTP error or the download times out | Check the release tag, API rate limit and network access. If the API is blocked, ask for the approved wheel and [install it manually](#manual). |
+| Installation succeeds but import fails or reports an older version | Check `sys.executable` in the running session. Use that interpreter's `-m pip`, or `%pip` in the notebook, and restart the kernel. |
+| Missing Rust compiler or linker | A source build has started. Use a wheel if you do not need to build from source, or install the [developer prerequisites](#source). |
+| Backend is `python` or the native extension cannot load | Older releases could fall back to Python. v0.10.0 requires Rust. Reinstall the matching wheel in a clean environment or rebuild the extension from your checkout. |
+
+Still blocked? [Report an installation issue](issues.qmd) with the wheel
+filename, your platform, Python version and the error message.

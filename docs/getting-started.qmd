@@ -1,0 +1,85 @@
+---
+title: "Linear referencing and data requirements"
+sidebar-title: "Linear referencing"
+---
+
+If you have not installed pyroads yet, follow the
+[installation guide](installation.qmd) before running the validation example.
+
+## Locate a row on a road
+
+An interval has both an **identity** and a **location**. A coordinate of
+5.2 on H001 says nothing about coordinate 5.2 on H002.
+
+| Field | Meaning | Example |
+|---|---|---|
+| `road` | Route or asset identifier | `H001` |
+| `cwy` | Carriageway | `L` |
+| `xsp` | Cross-sectional position, often a lane | `L1` |
+| `s`, `e` | Start and end straight line kilometre (SLK) | 5.2, 5.4 |
+| `a`, `b` | Start and end in true distance along the road | 5.25, 5.45 |
+| `iri` | A survey variable, here the International Roughness Index | 2.8 |
+
+These names are examples, not a required schema. Pass column names as
+strings. Keep the same coordinate system, direction and units on both
+sides of a comparison. Ordinary interval overlap uses the half-open range
+$[s,e)$: a row ending at 5.4 and one starting at 5.4 touch but share no
+length. A point observation is **not** a zero-length interval; define the
+extent it represents before merging.
+
+### SLK versus true distance
+
+SLK is a road reference. A change in the reference system, sometimes called
+a *point of equation*, can cause an SLK jump even when the travelled
+distance is continuous. Conversely, adjacent SLKs need not prove true
+continuity. Use the two-measure segmenter when both must agree.
+`on_slk_intervals` compares exactly **one** pair of columns; it does not
+convert between measures or infer geographic proximity.
+
+| Operation | Units |
+|---|---|
+| Interval merge and homogeneous segmentation | Use a consistent linear unit for endpoints and any bounds. |
+| Discontinuity and length-based segmenter | Examples use km. Comparisons rounded to three decimals then correspond to metre precision. |
+| `reshape` interval inputs | Supply km. The grid uses integer metres; `max_segment` and `segment_size` are metres. |
+
+## Validate before analysis
+
+```python
+import pandas as pd
+from pyroads import segmenter as seg
+
+rows = pd.DataFrame({
+    "road": ["H001", "H001", "H001"],
+    "cwy": ["L", "L", "L"],
+    "s": [5.2, 5.4, 5.8],
+    "e": [5.4, 5.6, 6.0],
+})
+keys = ["road", "cwy"]
+rows = rows.sort_values([*keys, "s"]).reset_index(drop=True)
+seg.check_linear_index(rows[["s", "e"]])
+seg.check_linear_index_is_ordered_and_disjoint(rows, ("s", "e"), keys)
+```
+
+The gap from 5.6 to 5.8 is allowed. The first check validates individual
+intervals, and the second compares rows within groups. Neither fills gaps.
+Do **not** require disjoint observations if multiple surveys are meant to
+contribute to the same target; instead decide how to handle repeated
+coverage in the [merge model](merge-math.qmd#coverage).
+
+## pandas and Polars
+
+Use the same library for both inputs of a two-frame operation. Pass eager
+dataframes, collecting a Polars `LazyFrame` first. PyArrow is an internal
+interchange format, not a substitute public dataframe type.
+
+- pandas has index labels. Keep them unique when they identify source
+  records. `reset_index()` can preserve an old label as an explicit column.
+- Polars has row positions. If you will sort, filter or join results back,
+  save a stable asset ID **before** changing row order.
+- A dataframe result normally uses the input library. An ID function can
+  return a Series; a normalised cross-section returns two frames. The
+  network downloader always returns pandas.
+- For numeric results, distinguish an absent observation from a measured
+  zero. In Polars, a missing aggregate is `null`; an arithmetic `NaN` can
+  still be a floating-point value. Inspect `is_null()` and `is_nan()`
+  separately.

@@ -6,64 +6,50 @@ linear road-asset data. It consolidates the former `segmenter`,
 
 ## Installation
 
-### Precompiled release wheels
+pyroads is distributed through [GitHub Releases](https://github.com/Main-Roads/pyroads/releases),
+not PyPI. Choose one method. Both wheel options include the Rust extension
+and do not require a compiler.
 
-Precompiled wheels are published on the
-[GitHub Releases page](https://github.com/Main-Roads/pyroads/releases). Each
-release has one wheel per platform: Windows x86-64, Linux x86-64 and Linux
-aarch64 (ARM64). The wheels use CPython's stable ABI (`abi3`), so the same
-wheel installs on CPython 3.10 and newer (regular, not free-threaded builds);
-releases are tested on CPython 3.10 to 3.14. Other platforms, such as macOS,
-need a source build with a Rust toolchain.
+### 1. Automatic installation (recommended)
 
-These wheels include the Rust extension, so Windows and Databricks users do not
-need Rust or a C compiler installed locally. pip installs the runtime
-dependencies: pandas 2.0 or newer, NumPy, pyarrow 14 or newer, `deprecated`
-and `requests`. Polars 1.3 or newer is optional (`pyroads[polars]`).
+Run the [automatic wheel installer](docs/_install-wheel.md) in Python,
+Jupyter or Databricks. It selects a wheel for your interpreter, operating
+system and CPU from the latest stable release or a tag you specify.
 
-#### Install the latest compatible wheel
+### 2. Manual wheel installation
 
-The following notebook-friendly snippet selects the latest release and the
-wheel matching the running platform and architecture:
+Download the matching `.whl` from the [latest release](https://github.com/Main-Roads/pyroads/releases/latest)
+for Windows x86-64, Linux x86-64 or Linux ARM64. The v0.10.0 build uses
+`cp310-abi3` for regular CPython 3.10 and newer. For earlier releases
+with interpreter-specific wheels, match the exact CPython version.
+Run the command for your platform in a folder containing only that wheel:
 
-```python
-import platform
-import sys
-import requests
-
-if sys.version_info < (3, 10):
-	raise RuntimeError("pyroads needs Python 3.10 or newer")
-
-if sys.platform == "win32":
-	platform_tag = "win_amd64"
-elif sys.platform.startswith("linux"):
-	platform_tag = f"manylinux_2_17_{platform.machine()}"
-else:
-	raise RuntimeError(
-		f"No pyroads wheel for {sys.platform}; wheels exist for Windows x86-64 "
-		"and Linux x86-64/aarch64"
-	)
-
-release = requests.get(
-	"https://api.github.com/repos/Main-Roads/pyroads/releases/latest"
-	).json()
-wheel_url = next(
-	asset["browser_download_url"]
-	for asset in release["assets"]
-	if "-abi3-" in asset["name"]
-	and platform_tag in asset["name"]
-)
-
-# Install the selected wheel in the active environment
-!python -m pip install $wheel_url
+```powershell
+# Windows (PowerShell)
+python -m pip install (Get-Item .\pyroads-*.whl).FullName
 ```
 
-This works for local Windows/Linux environments and Databricks Linux
-notebooks. For a Unity Catalog Volume or cluster library, upload the selected
-wheel URL's file and configure that same wheel through the Databricks library
-interface.
+```bash
+# Linux (Bash)
+python -m pip install ./pyroads-*.whl
+```
 
-Verify the installed package and active native backend:
+### 3. Build from source (developers)
+
+A clone contains source, not binaries. For the 0.10.0 development build,
+install Git, uv, stable Rust and your platform's C build tools, then run:
+
+```bash
+git clone --branch rust-core https://github.com/Main-Roads/pyroads.git
+cd pyroads
+uv sync --extra dev --extra polars
+uv run pytest
+```
+
+### Verify the installation
+
+Run this in the target environment (`uv run python` for the checkout).
+Expect the selected version and the `rust` backend.
 
 ```python
 import pyroads
@@ -71,30 +57,8 @@ print(pyroads.__version__)
 print(pyroads.backend())
 ```
 
-The expected backend for a release wheel is `rust`.
-
-### Developer installation from source
-
-Installing directly from GitHub builds the Rust extension locally and therefore
-requires a compatible Rust toolchain with `cargo` and `rustc`, plus a Python
-build environment. Install a tagged release, or `main` for the latest
-unreleased changes:
-
-```bash
-pip install git+https://github.com/Main-Roads/pyroads.git@v0.10.0
-pip install git+https://github.com/Main-Roads/pyroads.git@main
-```
-
-The build frontend installs Maturin automatically. pyroads always runs its
-Rust kernels: if the extension cannot be imported, `import pyroads` fails with
-an installation hint.
-
-For development from a checkout:
-
-```bash
-uv sync
-uv run pytest
-```
+See the [installation guide](docs/installation.qmd) for platform tags,
+native rebuilds and troubleshooting.
 
 ## Public API
 

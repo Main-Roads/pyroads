@@ -1,0 +1,80 @@
+---
+title: "Road asset analysis with pyroads"
+sidebar-title: "Overview"
+description: "Merge surveys, split road networks and analyse pavement condition with pandas or Polars."
+toc: false
+---
+
+::: {.project-owner}
+<a href="https://www.mainroads.wa.gov.au/"><img src="https://www.mainroads.wa.gov.au/globalassets/images/logos/mrwa-100-year-logo-white.svg" alt="Main Roads Western Australia" width="172" height="44" referrerpolicy="no-referrer"></a>
+
+Owned by **Main Roads WA**\
+Developed by the **Network Management and Delivery team**
+:::
+
+::: {.project-links}
+[Get started](installation.qmd){.btn .btn-primary}
+[Try a merge](#a-first-merge)
+[Report an issue](issues.qmd)
+:::
+
+## Choose by output
+
+A plan might cover one kilometre in a single row while a survey records
+100 ten-metre readings. Use **interval merge** to keep the plan's boundaries
+or **overlay** to see every change in either dataset.
+
+| Result you need | Guide |
+|---|---|
+| Survey statistics for each work package, even if unmatched | [Interval merge](merge.qmd) |
+| Pieces split at every boundary, with positions from both inputs | [Overlay](segmentation.qmd#overlay) |
+| A run ID for each observation between breaks | [Discontinuities](segmentation.qmd#discontinuities) |
+| Length-limited pieces of continuous pavement | [Split a run](segmentation.qmd#split-runs) |
+| The lanes present at each position | [Cross-sections](segmentation.qmd#cross-sections) |
+| Regular grid cells or ranges rebuilt from them | [Reshaping](reshape.qmd) |
+| Treatment lengths based on pavement condition | [Homogeneous segmentation](homogeneous.qmd) |
+| Network attributes, lane pivots or code lookups | [Data utilities](utilities.qmd) |
+
+## A first merge
+
+One kilometre of road has two roughness readings. The first applies to a
+quarter of the distance and the other to three quarters.
+
+```python
+import pandas as pd
+from pyroads.merge import Action, Aggregation, on_slk_intervals
+
+plan = pd.DataFrame({"road": ["H001"], "start": [0.0], "end": [1.0]})
+survey = pd.DataFrame({
+    "road": ["H001", "H001"],
+    "start": [0.0, 0.25],
+    "end": [0.25, 1.0],
+    "iri": [2.0, 6.0],
+})
+
+report = on_slk_intervals(
+    target=plan,
+    data=survey,
+    join_left=["road"],
+    column_actions=[Action("iri", Aggregation.LengthWeightedAverage())],
+    from_to=("start", "end"),
+)
+assert report["iri"].tolist() == [5.0]
+```
+
+The result is $0.25(2)+0.75(6)=5$, not the row average of 4. If the
+second survey stopped early, the choice of denominator would matter too.
+The [worked example](merge-math.qmd#worked-example) calculates both answers.
+
+## How to use this guide
+
+This guide covers **pyroads 0.10.0 (development)**. Start with
+[installation](installation.qmd) and [linear referencing](getting-started.qmd).
+The road examples use synthetic data, so you do not need a live road network or GIS.
+Run the Python blocks on each page in order, starting with a fresh session
+for each page. The [ArcGIS example](utilities.qmd#fetch) is optional and
+requires network access. The [performance guide](performance.qmd) covers
+large inputs, worker settings and local development.
+
+Main Roads WA logo: State of Western Australia
+([copyright and conditions of use](https://www.mainroads.wa.gov.au/disclaimer-copyright/)).

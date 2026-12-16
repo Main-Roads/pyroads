@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 244" role="img" aria-labelledby="title desc">
+  <title id="title">From survey intervals to overlap weights</title>
+  <desc id="desc">A 100 metre package includes 20 and 30 metres of asphalt,
+  40 metres of seal and a 10 metre gap. Ten metres of survey at either end
+  fall outside the package.</desc>
+  <defs>
+    <pattern id="gap" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#fff5dc"/>
+      <path d="M0 8L8 0" stroke="#e2bc68" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect width="880" height="244" fill="white"/>
+  <g font-family="system-ui, sans-serif" font-size="18" fill="#18324a">
+    <text x="12" y="28">Metres</text>
+    <text x="12" y="79">P1</text>
+    <text x="12" y="145">Survey</text>
+    <text x="12" y="211">Overlap</text>
+    <g text-anchor="middle">
+      <text x="128" y="28">90</text>
+      <text x="188" y="28">100</text>
+      <text x="308" y="28">120</text>
+      <text x="548" y="28">160</text>
+      <text x="608" y="28">170</text>
+      <text x="788" y="28">200</text>
+      <text x="848" y="28">210</text>
+    </g>
+    <path d="M128 38H848 M128 38V160 M848 38V160 M308 38V224 M548 38V224 M608 38V224"
+          fill="none" stroke="#abbac5" stroke-dasharray="4 4"/>
+    <rect x="188" y="51" width="600" height="42" fill="#203d58"/>
+    <path d="M128 117H308V159H128Z M608 117H848V159H608Z M188 183H308V225H188Z M608 183H788V225H608Z" fill="#08766e"/>
+    <path d="M308 117H548V159H308Z M308 183H548V225H308Z" fill="#345da6"/>
+    <rect x="548" y="183" width="60" height="42" fill="url(#gap)"/>
+    <path d="M128 117H188V159H128Z M788 117H848V159H788Z" fill="#badcd7"/>
+    <path d="M188 38V231 M788 38V231" stroke="#203d58" stroke-width="2"/>
+    <g text-anchor="middle" fill="white" font-weight="600">
+      <text x="488" y="79">100 m</text>
+      <text x="248" y="145">AC</text>
+      <text x="428" y="145">Seal</text>
+      <text x="698" y="145">AC</text>
+      <text x="248" y="211">20 m</text>
+      <text x="428" y="211">40 m</text>
+      <text x="578" y="211" fill="#533800">Gap</text>
+      <text x="698" y="211">30 m</text>
+    </g>
+  </g>
+</svg>
