@@ -38,11 +38,11 @@ python -m pip install ./pyroads-*.whl
 
 ### 3. Build from source (developers)
 
-A clone contains source, not binaries. For the 0.10.0 development build,
+A clone contains source, not binaries. For the 0.10.0 release build,
 install Git, uv, stable Rust and your platform's C build tools, then run:
 
 ```bash
-git clone --branch rust-core https://github.com/Main-Roads/pyroads.git
+git clone --branch v0.10.0 https://github.com/Main-Roads/pyroads.git
 cd pyroads
 uv sync --extra dev --extra polars
 uv run pytest

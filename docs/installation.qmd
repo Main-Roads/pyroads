@@ -15,10 +15,9 @@ file or a source directory instead of just the package name.
 ::: {.callout-note}
 ## Which version do I need?
 
-This guide targets **v0.10.0**. Methods 1 and 2 use the
+This guide targets **v0.10.0**. Methods 1 and 2 install the
 [latest published release](https://github.com/Main-Roads/pyroads/releases/latest).
-If its tag is older than v0.10.0, use [method 3](#source) to try the
-development version described here.
+Use [method 3](#source) to build from source or contribute to development.
 :::
 
 ## 1. Automatic installation (recommended) {#automatic}
@@ -88,12 +87,12 @@ On Windows, install the Visual Studio C++ Build Tools and Windows SDK.
 On Linux, install a C compiler and linker (for example, `build-essential`
 on Ubuntu).
 
-The following checks out the development branch used by this guide.
-For a reproducible build, replace `rust-core` with a published release
-tag and use a Python version supported by that tag.
+The following commands clone and build the **v0.10.0** release.
+For the latest development changes, replace `v0.10.0` with `main`.
+To reproduce an earlier release, specify its corresponding Git tag.
 
 ```bash
-git clone --branch rust-core https://github.com/Main-Roads/pyroads.git
+git clone --branch v0.10.0 https://github.com/Main-Roads/pyroads.git
 cd pyroads
 uv sync --extra dev --extra polars
 uv run pytest
@@ -135,8 +134,8 @@ assert pyroads.backend() == "rust"
 ```
 
 Check the interpreter path. For a wheel, the version should match the
-selected GitHub tag without the leading `v`. The v0.10.0 development
-build should print `0.10.0` and `rust` after the path.
+selected GitHub tag without the leading `v`. For v0.10.0, the expected
+output is `0.10.0` and `rust` after the interpreter path.
 You can now [validate your road data](getting-started.qmd#validate-before-analysis).
 
 ## Troubleshooting
