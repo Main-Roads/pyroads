@@ -1,0 +1,132 @@
+---
+title: "Group observations by condition"
+sidebar-title: "Homogeneous segmentation"
+---
+
+Suppose roughness rises sharply halfway along an otherwise continuous
+road. A [discontinuity check](segmentation.qmd#discontinuities) cannot
+find that transition if the keys and interval endpoints stay continuous.
+Homogeneous segmentation looks for a change in one or more **numeric
+variables** and labels runs of existing observations.
+
+## Choose a method
+
+| Method | Python function in `pyroads.homogeneous_segmentation` | Prefer when |
+|---|---|---|
+| MCV | `segment_ids_to_minimize_coefficient_of_variation` | Relative scatter within each part matters and the variables have meaningful nonzero means. |
+| SHS | `segment_ids_to_maximize_spatial_heterogeneity` | You want a split that explains a large fraction of total variation. |
+
+Both take `data`, `measure`, `variable_column_names`,
+`allowed_segment_length_range=None` and `n_jobs=None`. There is no road
+key argument. Pass **one continuous path at a time**, not a frame of
+unrelated roads or both directions of a network.
+
+## Find a change in roughness
+
+```python
+import pandas as pd
+from pyroads.homogeneous_segmentation import (
+    segment_ids_to_minimize_coefficient_of_variation as mcv,
+    segment_ids_to_maximize_spatial_heterogeneity as shs,
+)
+
+survey = pd.DataFrame({
+    "s": range(8), "e": range(1, 9),
+    "iri": [2.0, 2.1, 2.0, 2.1, 6.0, 6.1, 6.0, 6.1],
+})
+options = dict(
+    measure=("s", "e"),
+    variable_column_names=["iri"],
+    allowed_segment_length_range=(1.0, 5.0),
+)
+survey["mcv"] = mcv(survey, **options)
+survey["shs"] = shs(survey, **options)
+assert survey["mcv"].tolist() == survey["shs"].tolist() == [1] * 4 + [2] * 4
+
+report = survey.groupby("shs").agg(
+    start=("s", "min"), end=("e", "max"), mean_iri=("iri", "mean"),
+)
+print(report)
+```
+
+Both methods identify the break at 4. The two mean readings are 2.05 and
+6.05. The final `groupby` is a separate reporting choice; here each row
+has the same length. For unequal sampling intervals, decide whether your
+reported mean should be weighted by length.
+
+## How a split is scored
+
+Within a part, consider a boundary between two rows. Call the observations
+before the boundary $L$, the observations after it $R$ and the whole part
+$S$. For a single variable, define
+
+$$
+\bar x_A=\frac{1}{|A|}\sum_{j\in A}x_j,\qquad
+V(A)=\sum_{j\in A}(x_j-\bar x_A)^2 .
+$$
+
+### MCV
+
+The coefficient of variation here uses the sample standard deviation
+relative to the magnitude of the mean. The candidate score is
+
+$$
+\mathrm{CV}(A)=\frac{\sqrt{V(A)/(|A|-1)}}{|\bar x_A|},\qquad
+P(L,R)=\frac{\mathrm{CV}(L)+\mathrm{CV}(R)}{2}.
+$$
+
+MCV minimises $P$. A singleton has no sample standard deviation, and a
+zero or near-zero mean can make the ratio undefined or unstable. Inspect
+the variables before choosing this criterion.
+
+### SHS
+
+$$
+Q(L,R)=1-\frac{V(L)+V(R)}{V(S)}.
+$$
+
+SHS maximises $Q$. A large value means the two parts explain much of the
+original variation. If every observation is identical, $V(S)=0$ and this
+ratio cannot identify a useful boundary.
+
+With several columns, the method averages their scores for each candidate.
+The statistics count **rows**, not metres. Row lengths enter the length
+tests, not the sample means. Very short observations sampled more densely
+can therefore influence the split more than long observations.
+
+## Length and alignment rules
+
+1. Exclude rows missing any requested variable. Sort retained rows by
+   measure start. Supply valid, finite, positive-length observations.
+2. Compute the part length from the **sum of row lengths**, not the
+   distance between the first start and last end. This is why a gap
+   should be handled before statistical segmentation.
+3. The bounds are `(minimum, maximum)` in the units of `measure`. With
+   `None`, the maximum is the total length, so ordinary finite data
+   receives a single ID. Supply an explicit maximum to request subdivision.
+4. A part longer than the maximum is tested for admissible boundaries.
+   The minimum-length check uses strict cumulative-length comparisons
+   and excludes boundaries too near invalid neighbours. Tied optimal
+   positions can introduce more than one break. The operation recurses
+   on oversized parts, not on every part.
+5. An input row is never cut. A part with no admissible split can remain
+   longer than the requested maximum. Check the output lengths if you
+   have a strict reporting requirement.
+
+The result is a **one-based** Series aligned to the original input, even
+when the internal sort changes the order. Missing observations receive
+pandas `<NA>` or Polars `null`. Exclusion does not automatically create
+a boundary on either side of the missing observation.
+
+```python
+incomplete = survey[["s", "e", "iri"]].copy()
+incomplete.loc[2, "iri"] = float("nan")
+ids = shs(incomplete, ("s", "e"), ["iri"])
+assert ids.index.equals(incomplete.index)
+assert pd.isna(ids.loc[2])
+assert ids.dropna().eq(1).all()
+```
+
+For a network, first separate roads, carriageways and discontinuities.
+Run the chosen method on each path. Combine the path key with the
+returned ID when reporting: ID 1 on one road is unrelated to ID 1 on another.

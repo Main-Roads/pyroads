@@ -1,0 +1,63 @@
+---
+title: "Report a bug or concern"
+---
+
+Use GitHub Issues to tell the Network Management and Delivery team about
+unexpected results, installation problems, slow operations or unclear
+documentation. You do not need to know what caused the problem.
+
+## Open an issue
+
+1. Sign in to GitHub and [search existing issues](https://github.com/Main-Roads/pyroads/issues?q=is%3Aissue), including closed ones. Try the function name or a short phrase from the error. If someone has already reported the problem, add any new details there.
+2. If you cannot find a match, [open a new issue](https://github.com/Main-Roads/pyroads/issues/new). Give it a specific title, such as *Clarify how LengthWeightedAverage handles gaps in a survey*.
+3. Copy the template below into the description. For a documentation concern, a link to the section, what was unclear and what you needed to know are enough.
+4. Preview your report, remove sensitive information and select **Create issue**. Keep the issue link so you can follow replies or add more details.
+
+::: {.callout-important}
+## Use made-up data
+
+Treat the issue as public. Never post internal road records, personal
+information, credentials or private URLs. Check file paths in tracebacks
+and screenshots too. For an interval example, replace road names and shift
+the coordinates while keeping the lengths, overlaps and gaps.
+:::
+
+## Report template
+
+```text
+What I was trying to do:
+
+Steps to reproduce or link to the documentation:
+
+What I expected and why:
+
+What actually happened (result or error message):
+
+Environment (operating system, Python, pyroads, pandas or Polars):
+```
+
+For a calculation, include a small runnable example with the input rows,
+join keys, units and function call. For example, if a 100 m target has
+only 60 m of survey data, explain whether you expected a mean over 60 m
+or 100 m. See [how gaps affect the denominator](merge-math.qmd#coverage).
+
+For a performance concern, include the input row counts, number of road
+groups, worker setting and how you measured time or memory. If a previous
+version was faster, include both versions and timings.
+
+## Find your versions
+
+Run this snippet in the Python session where you encountered the problem.
+It prints the platform and package versions without sharing local paths.
+
+```python
+import platform
+from importlib.metadata import PackageNotFoundError, version
+
+print(platform.system(), platform.machine(), "Python", platform.python_version())
+for name in ("pyroads", "pandas", "polars", "pyarrow"):
+    try:
+        print(name, version(name))
+    except PackageNotFoundError:
+        print(name, "not installed")
+```

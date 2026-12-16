@@ -1,0 +1,182 @@
+---
+title: "Reshape intervals and summarise runs"
+sidebar-title: "Grids and summaries"
+---
+
+Use `pyroads.reshape` when analysis depends on **regular cells** or
+**runs of adjacent cells**. These functions use kilometres for interval
+coordinates and metres for grid sizes. This differs from
+[`on_slk_intervals`](merge.qmd), which works directly with lengths in
+the supplied coordinate system.
+
+## Subdivide each original row
+
+```python
+import numpy as np
+import pandas as pd
+from pyroads import reshape
+
+link = pd.DataFrame({"road": ["H001"], "s": [0.0], "e": [0.25]})
+fixed = reshape.make_segments(
+    link, start="s", end="e", max_segment=100, split_ends=False, id=True,
+)
+balanced = reshape.make_segments(link, start="s", end="e", max_segment=100)
+np.testing.assert_allclose(fixed["Length"], [0.10, 0.10, 0.05])
+np.testing.assert_allclose(balanced["Length"], [0.10, 0.08, 0.07])
+```
+
+`make_segments` starts from each input row, not a continuous run.
+With `split_ends=False` the 250 m row keeps a 50 m remainder and the
+output includes `start_end`. With the default `split_ends=True` the
+last two pieces share the remaining distance and boundaries are rounded
+to 10 m. Do not use the latter if exact metre endpoints must survive.
+
+- `max_segment=100` is a distance in **metres**. `km=True` returns
+  kilometres; `km=False` returns metres. `as_km`, if supplied, overrides
+  `km`. Reserve the output name `Length`.
+- `id=True` adds `original_id` (pandas index plus one, or Polars position
+  plus one) and a one-based `segment_id`. Reset nonnumeric pandas indexes
+  first.
+- Supply `start_true` and `end_true` for true distances. When providing
+  both coordinate pairs, use `split_ends=False`; the two-pair balanced
+  path is not supported.
+- Carried columns repeat. Do not sum a repeated source cost as if each
+  piece incurred it. [Allocate source totals](merge-math.qmd#totals-and-conservation)
+  instead.
+
+## Expand into equal cells
+
+```python
+survey = pd.DataFrame({
+    "road": ["H001"] * 3,
+    "s": [0.0, 0.1, 0.3],
+    "e": [0.1, 0.3, 0.4],
+    "surf": ["AC", "AC", "Seal"],
+    "iri": [2.0, 5.0, 7.0],
+})
+cells = reshape.stretch(
+    survey, start="s", end="e", segment_size="GCD", as_km=False,
+)
+assert cells["SLK"].tolist() == [0, 100, 200, 300]
+assert cells["iri"].tolist() == [2, 5, 5, 7]
+```
+
+`stretch` replaces ranges with the start of each cell (`SLK` and/or
+`true_SLK`). `keep_ranges=True` retains range columns as well.
+`as_km=True` is the default; here we explicitly request metres.
+`sort` accepts a list of sort columns. `reshape.as_metres` converts a
+numeric pandas Series or NumPy array with `round(km * 1000)` to integers.
+
+The default step is the greatest common divisor (GCD) of the measured
+lengths in metres. Here $\gcd(100,200,100)=100$. For lengths $\ell_j$
+divisible by the step $g$, the expanded row count is
+$\sum_j \ell_j/g$. A single 101 m interval among 100 m intervals can
+reduce the GCD to 1 m. Estimate the resulting size **before** expanding.
+For an explicit step, use a positive integer divisor. A requested size
+larger than the GCD falls back to the GCD.
+
+## Recover continuous segments
+
+`get_segments` groups touching cells within each `id_vars` key. It can
+read intervals directly, or accept cell starts in metres and an explicit
+integer `segment_size`. Do not mix the two input forms.
+
+```python
+summary = reshape.get_segments(
+    survey, id_vars=["road"], start="s", end="e",
+    split_at=["surf"], summarise={"iri": ["mean", "size", "sum"]},
+)
+from_cells = reshape.get_segments(
+    cells, id_vars=["road"], SLK="SLK", segment_size=100,
+    split_at=["surf"], summarise={"iri": "mean"},
+)
+assert summary["iri_mean"].tolist() == from_cells["iri_mean"].tolist() == [4, 7]
+```
+
+| `START_SLK` | `END_SLK` | `surf` | `iri_mean` | `iri_size` | `iri_sum` |
+|---:|---:|---|---:|---:|---:|
+| 0.0 | 0.3 | AC | 4 | 3 | 12 |
+| 0.3 | 0.4 | Seal | 7 | 1 | 7 |
+
+The AC mean is $(2+5+5)/3=4$, not $(2+5)/2$. The 200 m row represents
+two cells. `sum` likewise adds the repeated values, not each source
+record once. Changing the grid changes the interpretation of a sum.
+
+### What starts a new run?
+
+- `id_vars` names the path. Missing IDs or missing point measures are
+  dropped. A break in regular spacing starts another run.
+- `split_at=False` adds no attribute boundaries. Pass `"surf"` or a list
+  such as `["surf", "speed_zone"]` to keep changes in those fields.
+- `split_at=True` infers split columns from the remaining attributes,
+  excluding the identifiers, point measures and explicitly summarised
+  variables. A unique record ID can accidentally force a split on each
+  source row. Prefer an explicit list for reproducible reporting.
+- With both SLK and true distance, changes in their offset matter too.
+  Use `start_true`/`end_true` for ranges and `true_SLK` for cell starts.
+- Repeated cells with the same identifiers, position and split values
+  can be deduplicated. This is not a way to average multiple survey passes.
+
+### Choose the output
+
+`summarise=True` returns ranges and grouping attributes. A dictionary
+adds named reductions such as `iri_mean`. `summarise=False` returns the
+cell rows with a `segment_id`, not necessarily one ID per original row.
+
+```python
+labelled = reshape.get_segments(
+    survey, id_vars=["road"], start="s", end="e",
+    split_at="surf", summarise=False,
+)
+assert labelled["segment_id"].tolist() == [0, 0, 0, 1]
+```
+
+Use `size` to count cells including missing readings and `count` for
+valid readings. An all-missing group can have a nonzero size, zero
+count, zero sum and missing mean. Unlike `merge.Aggregation.Sum()`,
+the reshape sum follows group-reduction semantics. Named numeric
+reductions can operate on runs without materialising every cell.
+Custom [calculation functions](utilities.qmd#calculations) can require
+the full expanded grid.
+
+## Join two grids and regroup
+
+`interval_merge` is a left-sided grid join with a summary step. It is
+useful when the right-hand attributes should influence the result's
+boundaries. Choose [interval merging by length](merge.qmd) instead for
+arbitrary overlaps or one guaranteed output per target.
+
+```python
+blocks = pd.DataFrame({
+    "road": ["H001", "H001"], "s": [0.0, 0.2], "e": [0.2, 0.4],
+})
+by_block = reshape.interval_merge(
+    blocks, survey, id_vars=["road"], start="s", end="e",
+    summarise={"iri": "mean"},
+)
+by_material = reshape.interval_merge(
+    blocks, survey, id_vars=["road"], start="s", end="e",
+    split_at=["surf"], use_ranges=False, summarise={"iri": "mean"},
+)
+assert by_block["iri_mean"].tolist() == [3.5, 6.0]
+assert by_material["END_SLK"].tolist() == [0.3, 0.4]
+```
+
+The first result respects the original 200 m blocks. In the second, AC
+continues across the boundary at 0.2, so the new break is at 0.3.
+
+| Option | Meaning |
+|---|---|
+| `id_vars`, `start`, `end` | Shared column names. Use lists for identifiers. |
+| `left_id_vars`, `right_id_vars` | Side-specific lists, matched in order. Use the same number and meaning of key columns. |
+| `start_left`, `end_left`, `start_right`, `end_right` | Different endpoint names. Shared `start`/`end` override the respective side-specific names. |
+| `start_true`, `end_true` | Shared true measures; side-specific forms such as `start_true_left` are available. |
+| `split_at` | Defaults to `"left"` for left attributes. Choose `"right"`, `True`, `False` or an explicit list. |
+| `use_ranges` | `True` keeps original left ranges as grouping identifiers; `False` allows regrouping across them. |
+| `summarise` | Range output by default, or specify reductions by source column. |
+
+The shared GCD is based on lengths, not arbitrary offsets between the
+two layers. Make sure the cell starts align. With `use_ranges=False`,
+duplicate joined cell positions can retain just the first match. If
+overlapping right rows must all contribute, use `on_slk_intervals`.
+All four dataframe operations on this page accept `n_jobs`.

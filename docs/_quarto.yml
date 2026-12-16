@@ -1,0 +1,59 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "pyroads"
+  description: "Analyse road assets by linear position with pandas and Polars."
+  page-navigation: true
+  search: true
+  sidebar:
+    style: docked
+    title: "pyroads"
+    tools:
+      - icon: github
+        text: "Source on GitHub"
+        href: https://github.com/Main-Roads/pyroads
+    contents:
+      - text: Overview
+        href: index.qmd
+      - section: "Getting started"
+        contents:
+          - text: Installation
+            href: installation.qmd
+          - text: Linear referencing
+            href: getting-started.qmd
+      - section: "Interval merging"
+        contents:
+          - text: API and examples
+            href: merge.qmd
+          - text: Mathematics
+            href: merge-math.qmd
+      - section: "Road analysis"
+        contents:
+          - text: Segmentation
+            href: segmentation.qmd
+          - text: Grids and summaries
+            href: reshape.qmd
+          - text: Homogeneous segments
+            href: homogeneous.qmd
+          - text: Data utilities
+            href: utilities.qmd
+      - section: "Project"
+        contents:
+          - text: Performance
+            href: performance.qmd
+          - text: Report an issue
+            href: issues.qmd
+
+format:
+  html:
+    theme:
+      - cosmo
+      - styles.scss
+    toc: true
+    toc-depth: 3
+    code-copy: true
+    code-overflow: wrap
+    html-math-method: mathjax
+    link-external-newwindow: true

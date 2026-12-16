@@ -1,0 +1,203 @@
+---
+title: "Merge surveys onto a target network"
+sidebar-title: "Merge API and examples"
+---
+
+Use `pyroads.merge.on_slk_intervals` when the reporting intervals are
+already decided. It returns a new dataframe with the **same target rows,
+order and boundaries** and one column per named result. An observation
+can contribute to several targets. A target can use several observations
+without being duplicated.
+
+## A survey with a gap {#survey}
+
+Here the coordinates are in **metres**. Package `P1` spans 100 to 200.
+There are three observations on the left carriageway and a separate
+observation on the right. `P2` has no survey.
+
+```python
+import math
+import pandas as pd
+from pyroads.merge import Action, Aggregation as A, on_slk_intervals
+
+target = pd.DataFrame({
+    "road": ["H001", "H002"],
+    "cwy": ["L", "L"],
+    "s": [100, 100],
+    "e": [200, 200],
+}, index=["P1", "P2"])
+
+data = pd.DataFrame({
+    "road": ["H001"] * 4,
+    "cwy": ["L", "L", "L", "R"],
+    "s": [90, 120, 170, 100],
+    "e": [120, 160, 210, 200],
+    "crack_pct": [10.0, 20.0, 40.0, 99.0],
+    "cost": [30.0, 40.0, 80.0, 500.0],
+    "surface": ["AC", "Seal", "AC", "Gravel"],
+}, index=[35, 12, 80, 91])
+
+keys = ["road", "cwy"]
+bounds = ("s", "e")
+actions = [
+    Action("crack_pct", A.LengthWeightedAverage(), rename="survey_mean"),
+    Action("crack_pct", A.SumProportionOfTarget(), rename="package_pct"),
+    Action("cost", A.SumProportionOfData(), rename="allocated_cost"),
+    Action("surface", A.KeepLongest()),
+    Action("crack_pct", A.IndexOfMax(), rename="worst_record"),
+]
+result = on_slk_intervals(
+    target=target, data=data, join_left=keys,
+    column_actions=actions, from_to=bounds,
+)
+print(result)
+```
+
+| Package | `survey_mean` | `package_pct` | `allocated_cost` | `surface` | `worst_record` |
+|---|---:|---:|---:|---|---:|
+| P1 | 24.4444 | 22 | 120 | AC | 80 |
+| P2 | missing | missing | missing | missing | missing |
+
+`P1` has 90 m of survey. The survey mean divides by 90 m; the package
+percentage divides by 100 m. AC wins because its two pieces contribute
+50 m together. The right carriageway contributes nothing. Dropping `cwy`
+from `keys` would change the question, not just the runtime.
+
+```python
+assert result.index.equals(target.index)
+assert math.isclose(result.loc["P1", "survey_mean"], 2200 / 90)
+assert result.loc["P1", "allocated_cost"] == 120
+assert result.loc["P1", "surface"] == "AC"
+assert result.loc["P1", "worst_record"] == 80
+assert result.loc["P2", [a.rename for a in actions]].isna().all()
+```
+
+See the [derivation for all twelve aggregations](merge-math.qmd).
+
+## Call reference
+
+```text
+on_slk_intervals(target, data, join_left, column_actions, from_to,
+                 legacy=None, verbose=False, n_jobs=None)
+Action(column_name, aggregation, rename=None)
+```
+
+| Argument | How to choose it |
+|---|---|
+| `target` | The intervals to keep. Its existing columns are preserved. |
+| `data` | Observations supplying values. Use the same dataframe library as `target`. |
+| `join_left` | Nonempty **list** of shared key names. Include lane, direction, survey year or other dimensions that must match. For a single unkeyed line, add the same constant key to both frames. |
+| `column_actions` | List of `Action` objects. Multiple actions can read the same column. Give each result a distinct name. |
+| `from_to` | Pair of numeric endpoint names, in start/end order, shared by both frames. Rename mismatched columns before calling. |
+| `legacy` | Omit. Passing a boolean warns and has no effect in 0.10. Removal is planned for 1.0. |
+| `verbose` | Print group, action and elapsed-time diagnostics. |
+| `n_jobs` | Positive integer for this call only, or `None` to inherit the [process setting](performance.qmd#threads). |
+
+`Action` reads `column_name` from **data**, not the target. It uses the
+input name unless you supply `rename`. Use the factory methods on
+`Aggregation` rather than constructing it directly. Use numeric columns for
+all methods except `KeepLongest`, which also accepts text and categories.
+Numeric aggregates normally return floating-point values, including sums
+of integer counts. Keep identifiers that require exact large-integer
+precision out of floating-point results.
+
+## Choose a statistic
+
+| Question | Factory | Interpretation |
+|---|---|---|
+| What is the typical reading per record? | `A.Average()` | One vote per overlapping valid row |
+| What is the mean along surveyed length? | `A.LengthWeightedAverage()` | One vote per unit of valid overlap |
+| What is a high reading along the length? | `A.LengthWeightedPercentile(0.9)` | Interpolated by overlap length, not row count |
+| What quantity belongs to this package? | `A.SumProportionOfData()` | Allocate a source total by the fraction inside the target |
+| What is the contribution over the entire package? | `A.SumProportionOfTarget()` | Normalise an intensity by the full target length |
+| What is the sum of all intersecting records? | `A.Sum()` | Count each valid row in full, even for a sliver |
+| Which material occupies the most length? | `A.KeepLongest()` | Pool overlap by distinct value |
+| Which valid numeric observation comes first? | `A.First()` | Depends on source row identity, not chainage |
+| What are the extremes? | `A.Min()`, `A.Max()` | Smallest and largest valid values |
+| Where did those extremes come from? | `A.IndexOfMin()`, `A.IndexOfMax()` | Source labels in pandas, positions in Polars |
+
+`A.ProportionalSum()` is the deprecated name for `A.SumProportionOfData()`.
+It is **not** the target-normalised calculation.
+
+## Trace an observation back to its source
+
+```python
+audit = on_slk_intervals(target, data, keys, [
+    Action("crack_pct", A.First(), "first"),
+    Action("crack_pct", A.Max(), "peak"),
+    Action("crack_pct", A.IndexOfMax(), "source"),
+    Action("crack_pct", A.LengthWeightedPercentile(0.75), "p75"),
+], bounds)
+assert audit.loc["P1", "first"] == 20  # smallest numeric label: 12
+assert math.isclose(audit.loc["P1", "p75"], 30.714285714285715)
+winner = data.loc[audit.loc["P1", "source"]]
+assert winner["crack_pct"] == audit.loc["P1", "peak"]
+```
+
+`First()` selects the smallest numeric pandas index label among valid
+overlaps, including negative or fractional labels. For nonnumeric indexes
+it uses the earliest physical row. `IndexOfMax()` and `IndexOfMin()`
+return labels even when they are strings. For earliest **start**, first
+sort `data` by the start with a deliberate tie-breaker, retain the old
+identifier in a column and reset to a fresh default index.
+
+## Use the same actions with Polars
+
+```python
+import polars as pl
+
+packages = pl.from_pandas(target.rename_axis("package").reset_index())
+observations = pl.from_pandas(data.rename_axis("record").reset_index())
+out = on_slk_intervals(packages, observations, keys, actions, bounds)
+
+assert out["package"].to_list() == ["P1", "P2"]
+assert out["worst_record"].to_list() == [2.0, None]
+pos = int(out["worst_record"][0])
+assert observations["record"][pos] == 80
+assert out["survey_mean"].is_null().to_list() == [False, True]
+```
+
+The winning observation is the same. Polars reports **position 2**, not
+the explicit `record` column. Do not sort `observations` between the merge
+and the lookup. Filter null positions before converting them to integers.
+For Polars, explicitly convert floating `NaN` **keys** to `null` if they
+should never match; `NaN` and `null` are not interchangeable.
+
+## Audit missing coverage
+
+A low package percentage might indicate a good surface or a short survey.
+Add a constant numeric column to distinguish the two. For a per-variable
+measure, use one only where that variable is valid.
+
+```python
+observed = data.assign(
+    surveyed=1.0,
+    valid_crack=data["crack_pct"].notna().astype(float),
+)
+coverage = on_slk_intervals(target, observed, keys, [
+    Action("surveyed", A.SumProportionOfTarget(), "survey_fraction"),
+    Action("valid_crack", A.SumProportionOfTarget(), "valid_fraction"),
+], bounds)
+assert math.isclose(coverage.loc["P1", "survey_fraction"], 0.9)
+assert pd.isna(coverage.loc["P2", "survey_fraction"])
+```
+
+No overlap yields **missing**, not zero. Filling an unmatched fraction
+with zero is a reporting decision. If source intervals overlap each other,
+this diagnostic measures [summed exposure, not union coverage](merge-math.qmd#coverage).
+
+## Troubleshooting
+
+| Symptom or error | What to check |
+|---|---|
+| Unexpectedly empty results | Key types and spelling, missing keys, carriageway, coordinate units and positive overlap. `"001"` is not the number `1`. |
+| `InvalidJoinConfigurationError` | Key and endpoint columns must have the same names on both sides. |
+| `InvalidDataFrameError` or `DuplicateLabelError` | Use eager dataframes with simple unique column labels and unique pandas indexes. Flatten a MultiIndex first. |
+| `ZeroLengthSegmentError` | Remove or model points separately. [Validate](getting-started.qmd#validate-before-analysis) reversed and missing endpoints too. |
+| `OutputCollisionError` | Choose a `rename` that is not already in `target`. |
+| `InvalidAggregationError` or conversion failure | Check the source dtype; convert numeric strings deliberately. Use `KeepLongest` for material labels. |
+| `ValueError` on a percentile | Supply a fraction from 0 through 1, not a percentage from 0 through 100. |
+
+The merge-specific exceptions live in `pyroads.merge.exceptions` and
+derive from `MergeSegmentsError`. Ordinary Python errors, invalid thread
+counts and backend conversion errors can also propagate.

@@ -1,0 +1,181 @@
+---
+title: "Performance and development"
+sidebar-title: "Performance and development"
+---
+
+## What runs where?
+
+Python owns the public calls, dataframe validation, conversion and result
+assembly. Native Rust kernels handle the common interval, grouping, split
+and reduction workloads. PyArrow and the Arrow C stream interface let the
+extension read compatible column buffers without constructing Python
+objects for each row. Native calls can release the Python GIL.
+
+This does not make every call zero-copy. Object strings, numeric casts,
+unsupported types, sorting, output gathering and compatibility paths can
+allocate. Arbitrary callbacks and some unusual schemas use pandas.
+A Polars result alone does not prove that the whole operation ran in Polars.
+
+::: {.callout-warning}
+## Keep inputs stable during a call
+
+Do not mutate, resize or overwrite borrowed buffers until the operation
+returns. This includes writable NumPy arrays shared with a pandas frame.
+Pandas Copy-on-Write does not protect all external aliases. Concurrent
+readers are fine.
+:::
+
+## Reduce unnecessary work
+
+| Situation | Practical change |
+|---|---|
+| Several metrics on the same network | Send several `Action` objects in one merge. The kernel finds a target's overlaps once and reuses them. |
+| High overlap density | Check that the keys distinguish lanes and survey passes. More matches mean more contributions even without a dense overlap matrix. |
+| Many repeated text keys | Benchmark pandas categorical or Arrow-backed string columns. Preserve deliberate category order when interpreting segment IDs. |
+| Very fine grid | Prefer `get_segments` with named reducers to `stretch` followed by a manual groupby if only the summary is needed. |
+| Many lanes per section | Use `cross_sections_normalised` so section measures are not repeated for every membership. |
+| Very wide source | Read only keys, measures, needed attributes and stable record identifiers. Project before expanding rows. |
+| Work divided into batches | Partition along **complete independent keys**. An arbitrary row cut can lose a crossing overlap, split a run, or change a statistical boundary. |
+
+Row positions use native-width indexes internally. Group codes have
+32-bit capacity. Excess distinct-key cardinality raises an error; it is
+not a row-count recommendation. Avoid joining signed integers to unsigned
+values above $2^{63}-1$. Convert both keys to a common lossless type
+before joining, not a floating type that can lose large integer IDs.
+
+## Control native workers {#threads}
+
+The native pool uses Rayon. Polars has its own pool. If several processes
+share a machine, size both pools before importing either library. For
+example, in a POSIX shell:
+
+```bash
+export RAYON_NUM_THREADS=4
+export POLARS_MAX_THREADS=2
+```
+
+These are illustrative sizes, not recommended defaults. Consider the CPU
+allocation per process, not the total number of cores on a shared host.
+
+```python
+import pyroads
+
+print(pyroads.get_num_threads())
+pyroads.set_num_threads(2)
+try:
+    assert pyroads.get_num_threads() == 2
+finally:
+    pyroads.set_num_threads(None)
+```
+
+`set_num_threads` affects subsequent pyroads calls in the **whole
+process**. `None` restores the environment or CPU default. Where supported,
+`n_jobs` takes priority for just one operation; use a positive integer,
+not `0`, `-1` or a boolean. It does not resize the Polars pool. Some
+stages are serial; a higher limit does not guarantee a speedup.
+
+## Observe a merge
+
+For a quick check, pass `verbose=True`. For structured metrics register a
+callback with `pyroads.merge.configure_performance_logger`:
+
+```python
+import pandas as pd
+from pyroads.merge import (
+    Action, Aggregation, configure_performance_logger, on_slk_intervals,
+)
+
+events = []
+target = pd.DataFrame({"road": ["A"], "s": [0.0], "e": [1.0]})
+configure_performance_logger(lambda event, metrics: events.append((event, metrics)))
+try:
+    result = on_slk_intervals(
+        target, target.assign(iri=3.0), ["road"],
+        [Action("iri", Aggregation.Max())], ("s", "e"), n_jobs=1,
+    )
+finally:
+    configure_performance_logger(None)
+
+event, metrics = events[0]
+assert event == "on_slk_intervals"
+assert metrics["rows"] == 1 and metrics["actions"] == 1
+print(metrics)
+```
+
+The event includes elapsed `duration` in seconds, `groups`, `actions`
+and target `rows`. The callback is process-wide; `None` disables it.
+`MERGE_SEGMENTS_PERF_LOG=stdout` enables the built-in console logger
+when the merge module loads.
+
+## Benchmark the public operation
+
+Run from a checkout on Linux with an optimised extension. The benchmark
+harness reads `/proc` for resident memory. Do not run a compiler or
+another benchmark concurrently.
+
+```bash
+uv run python benchmarks/run.py --only merge split segment --kinds pandas object category polars
+uv run python benchmarks/run.py --only merge split segment --scale 0.0005
+uv run python benchmarks/run.py --only split_single split_skew --repeats 5
+```
+
+Compare the same Python, dependency versions, thread settings, inputs
+and output shapes. Check correctness before interpreting speedups.
+`--save` writes a JSON result and `--compare` reads a compatible reference.
+Repeat borderline cases in fresh processes, alternating builds.
+
+- `median_ms` and `iqr_ms` describe repeated warm timings and their spread.
+- `cold_increase_mib` is the first call's peak increase over live inputs.
+  `peak_mib` is the analogous warmed increase after resetting the process
+  high-water mark. Allocator reuse can give a zero increase despite real work.
+- `retained_mib` describes memory still resident after releasing the result.
+  `output_bytes` measures the logical result, not peak scratch space.
+- `--allocations` adds a separate traced allocation probe. Native heap
+  counters require a build with the optional `alloc-stats` feature.
+  Do not use that instrumented build for release timing comparisons.
+
+These measurements are not interchangeable with subtracting the lifetime
+peak of a separate input-only process. Report which definition and units
+you use (MiB is $2^{20}$ bytes; MB is $10^6$ bytes).
+
+## Working on pyroads {#development}
+
+The Python package lives in `src/pyroads`; the Rust crate is in
+`rust/_native`. Maturin builds the `pyroads._native` extension through
+PyO3. Follow the [source installation guide](installation.qmd#source)
+to set up the repository's `uv` environment, stable Rust and platform
+build tools. From the repository root, run:
+
+```bash
+uv sync --extra dev --extra polars
+uv run pytest
+uv run ruff check src
+uv run pyright src
+cargo fmt --manifest-path rust/_native/Cargo.toml -- --check
+PYO3_PYTHON="$PWD/.venv/bin/python" cargo test --release --manifest-path rust/_native/Cargo.toml
+```
+
+The last command uses POSIX environment syntax. On Windows set
+`PYO3_PYTHON` to the virtual environment's `Scripts/python.exe` before
+running Cargo. After native edits rebuild the extension before testing
+Python. For timing, activate the project environment and run
+`maturin develop --release --skip-install` from the repository root.
+
+`test/golden` compares public outputs with reference fixtures. Preserve
+the checked-in expectations when optimising: regenerating them from the
+implementation being tested would defeat the comparison.
+
+### Preview this documentation
+
+Install the [Quarto CLI](https://quarto.org/docs/get-started/). From
+the repository root:
+
+```bash
+quarto preview docs
+quarto render docs
+```
+
+The source pages are `.qmd` files. Examples are displayed as ordinary
+code blocks so rendering does not execute Python, query a live service
+or require Jupyter. Rendered HTML goes to `docs/_site/`. Rendering is
+local and does not publish anything.

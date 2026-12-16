@@ -1,0 +1,293 @@
+---
+title: "The mathematics of interval merging"
+sidebar-title: "Merge mathematics"
+description: "Overlap weights, conservation, coverage, weighted percentiles and tie rules for each pyroads aggregation."
+---
+
+An interval merge is a **keyed overlap followed by a reduction for each
+target and each action**. It is not an equality join on the endpoints,
+an interpolation of values along the road, or a new segmentation.
+The formulas below assume finite endpoints, positive lengths and finite
+nonmissing measurements.
+
+## Which pairs match?
+
+Write target row $i$ as $(k_i,T_i)$ and source row $j$ as
+$(h_j,D_j,x_j)$, where $k_i$ and $h_j$ are tuples of join keys and
+$x_j$ is the source column for the current action. Define
+
+$$
+T_i=[a_i,b_i), \qquad D_j=[c_j,d_j), \qquad
+L_i=b_i-a_i,\qquad \ell_j=d_j-c_j.
+$$
+
+Let $K_{ij}$ be 1 if the keys match component by component and neither
+tuple has a missing component, and 0 otherwise. The weight is the length
+of their common interval:
+
+$$
+w_{ij}=K_{ij}\,\max\!\left(0,\min(b_i,d_j)-\max(a_i,c_j)\right).
+$$
+
+The later start and earlier end bound the intersection. When the intervals
+merely touch, these are equal and the weight is zero. Endpoints need not
+be sorted in the input frames. Pyroads does not snap nearly equal merge
+endpoints to a grid; standardise precision upstream if a tiny sliver should
+not count.
+
+For a particular column, let
+
+$$
+J_i=\{j:w_{ij}>0,\ x_j\text{ is not missing}\},\quad
+n_i=|J_i|,\quad W_i=\sum_{j\in J_i}w_{ij}.
+$$
+
+Missing numeric values, including `NaN`, do not enter the calculation.
+A row can contribute to the surface action but not the roughness action.
+When $J_i$ is empty, all of the actions below return missing, **including
+the sums**. In the rest of this page assume $n_i>0$.
+
+## One package, three observations {#worked-example}
+
+Take package `P1` from the [merge example](merge.qmd#survey).
+The right carriageway fails the key test. All remaining lengths are metres.
+
+![Package P1 spans 100 to 200 m. Clipping the three survey rows to it leaves 20 m of AC, 40 m of Seal, a 10 m gap and 30 m of AC.](overlap.svg)
+
+| Source label | Interval | $\ell_j$ | $w_{ij}$ | Cracking $x_j$ (%) | Source cost $z_j$ | Surface |
+|---|---|---:|---:|---:|---:|---|
+| 35 | $[90,120)$ | 30 | 20 | 10 | 30 | AC |
+| 12 | $[120,160)$ | 40 | 40 | 20 | 40 | Seal |
+| 80 | $[170,210)$ | 40 | 30 | 40 | 80 | AC |
+
+We have $L_i=100$, $n_i=3$, $W_i=90$, and
+$\sum_j w_{ij}x_j=20(10)+40(20)+30(40)=2200$ percent-metres.
+The difference between the next three answers is entirely the choice of
+what constitutes one observation.
+
+## Means and target-normalised contribution
+
+### `Average()`
+
+$$
+\bar{x}_i=\frac{1}{n_i}\sum_{j\in J_i} x_j
+          =\frac{10+20+40}{3}\approx23.33\%.
+$$
+
+Every valid row has the same influence. Subdividing a long observation
+into several rows can change the result even if none of its values change.
+
+### `LengthWeightedAverage()`
+
+$$
+\mu_i=\frac{\sum_{j\in J_i}w_{ij}x_j}{W_i}
+      =\frac{2200}{90}\approx24.44\%.
+$$
+
+This estimates the mean intensity **where there is a reading**. Unmeasured
+length contributes neither a value nor a denominator. For positive weights
+the result lies between the observed minimum and maximum.
+
+### `SumProportionOfTarget()`
+
+$$
+R_i=\sum_{j\in J_i}x_j\frac{w_{ij}}{L_i}
+    =\frac{2200}{100}=22\%.
+$$
+
+This reports the observed contribution per unit of **total target
+length**. With disjoint data it gives the same numerical result as assigning
+zero contribution to uncovered length, provided there is at least one valid
+observation. That does not establish that the unmeasured road is defect-free.
+Length weighting is not area weighting when widths differ.
+
+## Totals and conservation
+
+### `Sum()`
+
+$$
+S_i=\sum_{j\in J_i}z_j=30+40+80=150.
+$$
+
+This counts each intersecting record in full. A source spanning four
+packages contributes its full value four times across the report. Use
+this for questions about *records intersecting each package*, not for
+allocating a budget.
+
+### `SumProportionOfData()`
+
+$$
+B_i=\sum_{j\in J_i}z_j\frac{w_{ij}}{\ell_j}
+    =30\frac{20}{30}+40\frac{40}{40}+80\frac{30}{40}=120.
+$$
+
+Here $z_j$ is a **total over a source interval**, assumed uniformly
+distributed within that interval. Only two thirds of the first cost and
+three quarters of the last belong to this package. `ProportionalSum()`
+is the deprecated synonym.
+
+If disjoint targets cover every valid source interval of a key exactly
+once, $\sum_i w_{ij}=\ell_j$. Exchanging the sums gives a useful check:
+
+$$
+\sum_i B_i
+=\sum_j z_j\,\frac{\sum_i w_{ij}}{\ell_j}
+=\sum_j z_j .
+$$
+
+Exclude missing contributions when summing the report. A shortfall can
+indicate a coverage gap or a key mismatch; an excess can indicate overlapping
+targets. The test assumes comparable units, matching keys and no duplicate
+source records counted as additional costs.
+
+## Length-weighted percentiles {#percentile}
+
+`LengthWeightedPercentile(p)` accepts $0\le p\le1$. It interpolates
+**between the centres of weighted observations sorted by value**, not
+between road positions. Do not use a cumulative-weight step function
+to reproduce it.
+
+1. Sort the valid pairs $(x_j,w_{ij})$ by ascending value to get
+   $(v_1,u_1),\ldots,(v_n,u_n)$. Keep repeated observations separate.
+2. If $n=1$, return $v_1$. Otherwise compute distances between successive
+   centres and normalise the first and last centres to 0 and 1:
+
+   $$
+   d_1=0,\qquad d_r=d_{r-1}+\frac{u_{r-1}+u_r}{2},\qquad
+   t_r=\frac{d_r}{d_n}.
+   $$
+
+3. Find adjacent centres with $t_r\le p\le t_{r+1}$. Interpolate:
+
+   $$
+   Q_i(p)=v_r+(v_{r+1}-v_r)\frac{p-t_r}{t_{r+1}-t_r}.
+   $$
+
+For `P1`, the sorted pairs are $(10,20),(20,40),(40,30)$.
+The centre distances are $0,30,65$, so $t=(0,30/65,1)$. At $p=0.75$:
+
+$$
+Q_i(0.75)=20+(40-20)\frac{0.75-30/65}{1-30/65}
+\approx30.7143\%.
+$$
+
+The endpoints give the minimum and maximum. With equal weights the
+centres are equally spaced. With just two valid values their coordinates
+are always 0 and 1, so the median is their midpoint regardless of length.
+Splitting a reading into multiple identical rows can introduce extra centres.
+
+## Selecting values and identifying rows
+
+For these examples $x_j$ is cracking again, except for `KeepLongest`.
+
+| Factory | Rule on $J_i$ | `P1` |
+|---|---|---|
+| `Min()` | $\min_j x_j$ | 10 |
+| `Max()` | $\max_j x_j$ | 40 |
+| `IndexOfMin()` | Label or position of a minimising source | 35 |
+| `IndexOfMax()` | Label or position of a maximising source | 80 |
+| `First()` | $x_j$ with the smallest source ordering key | 20 (label 12) |
+
+For `First`, the ordering key is a numeric pandas index label when
+available and otherwise the input row position. It is not the start of
+the interval. For tied extrema, the first winning overlap encountered is
+retained. The kernel visits overlaps in order of increasing source end;
+do not use equal ends as an implicit business tie-breaker.
+
+For `KeepLongest()` let $s_j$ be a category or numeric value. The winner is
+
+$$
+\underset{v}{\operatorname{arg\,max}}\;
+  \sum_{\{j\in J_i:s_j=v\}}w_{ij}.
+$$
+
+AC has $20+30=50$ m and Seal has $40$ m. Choosing the single longest
+intersection would incorrectly return Seal. Exact ties favour the first
+value encountered in the overlap traversal. If tied values require a
+specific priority, resolve that policy explicitly before reporting.
+
+## Coverage, gaps and double counting {#coverage}
+
+Define $C_i=W_i/L_i$. Whenever valid overlap exists,
+
+$$
+R_i=C_i\,\mu_i.
+$$
+
+This gives three useful checks:
+
+- **Complete, single coverage:** $C_i=1$ and the two length-based means
+  agree. Agreement alone does not prove coverage: the mean could be zero.
+- **Partial coverage:** for `P1`, $C_i=0.9$. If the Seal value were
+  missing, valid coverage for cracking would fall to $0.5$, even though
+  the surface column still covers 90 m.
+- **Repeated coverage:** two complete passes over the same road give
+  $C_i=2$. The weighted mean averages the passes; the target-normalised
+  sum counts both. A sum of weights is not the length of the union.
+  Gaps and double coverage can even cancel numerically.
+
+If each metre must count once, identify a single pass using keys, select
+one observation by an explicit policy, or [overlay disjoint layers](segmentation.qmd#overlay)
+and resolve conflicting values on the pieces first.
+
+## Check the formulas independently
+
+This small calculation is useful for auditing one target. It uses only
+the standard library and works directly from the source endpoints.
+
+```python
+from math import isclose
+
+a, b = 100, 200
+survey = [(90, 120, 10, 30), (120, 160, 20, 40), (170, 210, 40, 80)]
+weights = [max(0, min(b, d) - max(a, c)) for c, d, _, _ in survey]
+assert weights == [20, 40, 30]
+weighted = sum(w * x for w, (_, _, x, _) in zip(weights, survey))
+allocated = sum(w * z / (d - c) for w, (c, d, _, z) in zip(weights, survey))
+assert isclose(weighted / sum(weights), 24.444444444444443)
+assert weighted / (b - a) == 22
+assert allocated == 120
+```
+
+To check all twelve methods against the same numbers, run the following
+independent of the [API guide](merge.qmd). The `cost` and `surface`
+actions deliberately use different source columns from the percentages.
+
+```python
+import pandas as pd
+from pyroads.merge import Action, Aggregation as A, on_slk_intervals
+
+package = pd.DataFrame({"road": ["H001"], "s": [100], "e": [200]})
+records = pd.DataFrame({
+    "road": ["H001"] * 3,
+    "s": [90, 120, 170], "e": [120, 160, 210],
+    "pct": [10, 20, 40], "cost": [30, 40, 80],
+    "surface": ["AC", "Seal", "AC"],
+}, index=[35, 12, 80])
+checks = [
+    ("pct", A.Average(), "mean", 70 / 3),
+    ("pct", A.LengthWeightedAverage(), "weighted", 2200 / 90),
+    ("pct", A.SumProportionOfTarget(), "contribution", 22),
+    ("pct", A.LengthWeightedPercentile(0.75), "p75", 30.714285714285715),
+    ("pct", A.Min(), "low", 10),
+    ("pct", A.Max(), "high", 40),
+    ("pct", A.IndexOfMin(), "low_id", 35),
+    ("pct", A.IndexOfMax(), "high_id", 80),
+    ("pct", A.First(), "first", 20),
+    ("cost", A.Sum(), "total", 150),
+    ("cost", A.SumProportionOfData(), "allocated", 120),
+    ("surface", A.KeepLongest(), "material", "AC"),
+]
+actions = [Action(col, method, name) for col, method, name, _ in checks]
+row = on_slk_intervals(package, records, ["road"], actions, ("s", "e")).iloc[0]
+for _, _, name, expected in checks:
+    if isinstance(expected, str):
+        assert row[name] == expected
+    else:
+        assert isclose(row[name], expected)
+```
+
+For production data, use the [public merge API](merge.qmd). The native
+implementation indexes the source intervals within keys and reuses a
+target's matches across actions. The $w_{ij}$ notation does **not** imply
+that it constructs a dense target-by-source matrix.

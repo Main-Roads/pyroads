@@ -1,0 +1,167 @@
+---
+title: "Network data, lane pivots and lookups"
+sidebar-title: "Data utilities"
+---
+
+## Download a road network {#fetch}
+
+`pyroads.segmenter.fetch_road_network_info` queries the Main Roads Western
+Australia road network through the ArcGIS REST API. This optional example
+needs internet access. It is a recipe for a live service, not a fixed test
+dataset.
+
+```python
+from pyroads.segmenter import fetch_road_network_info
+
+roads = fetch_road_network_info(
+    additional_params={
+        "where": "ROAD = 'H001'",
+        "outFields": "OBJECTID,ROAD,CWY,START_SLK,END_SLK",
+    },
+    chunk_limit=1,
+    request_timeout=30.0,
+)
+print(roads.head())
+```
+
+The default request fetches attributes, not geometry, and orders by
+`OBJECTID`. An initial count request precedes the pages of features.
+`chunk_limit` limits **pages**, not records; the example may be incomplete.
+Use `None` to retrieve all pages. `request_timeout` applies to each
+request. Both limits must be positive when specified.
+
+- `url` can select another compatible ArcGIS query endpoint.
+- `query_params` replaces the default parameters. `additional_params`
+  overrides selected entries; extra keyword arguments take precedence.
+  Request `returnGeometry=True` only if needed.
+- The return is a normalised pandas DataFrame, not a GeoDataFrame or
+  a file. All fetched features are assembled in memory. Filter on the
+  server first, then save explicitly with `roads.to_parquet(...)` if needed.
+- Verify the field names and the survey date against the live service.
+  Save a snapshot if an analysis must be reproducible.
+
+## Pivot lanes
+
+Use a *long* frame for filtering and grouping individual lanes. A *wide*
+frame is useful for comparing readings at the same location. Before
+pivoting, [align the lane boundaries](segmentation.qmd#cross-sections)
+if lane records cover different ranges.
+
+```python
+import pandas as pd
+from pyroads.pivot import lane_to_col, lane_to_row
+
+lanes = pd.DataFrame({
+    "road": ["H001", "H001"],
+    "xsp": ["L1", "L2"],
+    "iri": [2.0, 5.0],
+})
+wide = lane_to_col(lanes, xsp="xsp", id_vars=["road"], values="iri")
+assert wide.loc[0, "iriL1"] == 2.0
+assert wide.loc[0, "iriL2"] == 5.0
+
+long = lane_to_row(wide, id_vars=["road"], lane_var="lane", prefixes="iri")
+long["xsp"] = long["lane"].str.removeprefix("iri")
+assert long["xsp"].tolist() == ["L1", "L2"]
+```
+
+`lane_to_col` combines the variable and lane names. Include position
+columns in `id_vars` when the road has multiple observations. For a
+duplicate identifier/lane combination the pivot uses `first`, not a
+mean. The current pivot uses `-1` as a missing-value placeholder;
+check for meaningful `-1` values before using it. Regular lanes are the
+default; `turn_pockets` and `all_lanes` change the included codes.
+
+`lane_to_row` with a single prefix retains the source column name in
+`lane_var`, as shown above. For a separate direction column and numbered
+fields such as `depth_1` and `depth_2`, the historical wrapper uses a
+different signature:
+
+```python
+from pyroads.mappings.cross_sectional_position import lane_to_row as numbered_lanes
+
+record = pd.DataFrame({
+    "road": ["H001"], "dir": ["R"], "depth_1": [12], "depth_2": [15],
+})
+depths = numbered_lanes(record, dirn="dir", id_vars=["road"], prefixes=["depth_"])
+assert depths["XSP"].tolist() == ["R1", "R2"]
+```
+
+`pyroads.pivot.lane_side_split(data, xsp)` replaces a regular lane code
+such as `R2` with `SIDE="R"` and `LANE_NO=2`. Use simple codes with
+numeric suffixes. The `lane_to_side` helper in
+`pyroads.mappings.cross_sectional_position` extracts only a leading
+uppercase `L` or `R`. `hsd_to_side(data, hsd)` maps a direction column
+to `side`. `cway_to_side(data, cway)` can expand one carriageway record
+into two rows; check the resulting directions before counting assets.
+
+## Map codes to descriptions
+
+Treat the included lookup tables as conventions for particular datasets.
+Check the source codebook rather than assuming two datasets use the same
+IDs. An unmapped code is not automatically the category `"Unknown"`.
+
+```python
+from pyroads.mappings.cross_sectional_position import get_lanes
+from pyroads.mappings.pavement import map_pavement_type_name_to_id
+from pyroads.mappings.region import name_to_number
+from pyroads.mappings.surface import surf_id, surf_type
+
+assets = pd.DataFrame({
+    "surface_type": [1, 4],
+    "base": ["Gravel", "Concrete"],
+    "region": ["Pilbara", "South West"],
+})
+assets["material"] = surf_type(assets, to="short")
+assets["base_id"] = assets["base"].map(map_pavement_type_name_to_id)
+assets["region_id"] = assets["region"].map(name_to_number)
+assert assets["material"].tolist() == ["DGA", "Concrete"]
+assert surf_id(assets, source="material", to="short").tolist() == [1, 4]
+assert get_lanes(lanes["xsp"], current="xsp", new="dtims").tolist() == [1, 3]
+```
+
+| Module in `pyroads.mappings` | Lookup |
+|---|---|
+| `surface` | `surf_type(data, source="surface_type", to="short")` maps IDs to `full`, `short`, `asphalt`, `grouped` or `group_id`. `surf_id` expects values in the named representation. Grouped mappings are many-to-one, so reversing them cannot recover a unique source. |
+| `pavement` | `name_to_id` and `id_to_name` dictionaries, also exported as `map_pavement_type_name_to_id` and `map_pavement_type_id_to_name`. |
+| `region` | `name_to_number` and `number_to_name` dictionaries. |
+| `cross_sectional_position` | `get_lanes(series, current, new)` translates between `xsp`, `lane`, `dtims` and `description`. Check the mapping against your lane inventory. |
+| `route` | `route_description(series, format="new")` accepts `"new"` or `"old"` numbering. `route_change(series, method="old")` converts new IDs to historical codes. In this revision the default `"new"` branch raises `ValueError`; do not rely on it for the inverse. |
+
+The Series examples here use pandas. A helper that uses `Series.map`
+is not a Polars expression; use the relevant dataframe adapter or a
+lookup in your own library.
+
+## Calculation helpers {#calculations}
+
+`pyroads.calc` provides small pandas Series reducers. Use them with a
+grouped Series or as callbacks in [reshape summaries](reshape.qmd).
+They are not `merge.Action` factories.
+
+```python
+import numpy as np
+from pyroads import calc
+
+readings = pd.Series([2.0, 5.0, 5.0, 8.0])
+assert calc.first(readings) == 2
+assert calc.last(readings) == 8
+assert calc.most_common(readings) == 5
+assert calc.q75(readings) == 5.75
+
+curve = calc.deteriorate(initial=100, rate=10, percentage=True, n_periods=2)
+np.testing.assert_allclose(curve, [100, 90.0, 81.0])
+```
+
+- `first` and `last` take the first and last positions, including a
+  missing value there. Sort first if order matters.
+- `most_common` takes the first pandas mode, or `NaN` if there is none.
+  This is a frequency count, not `KeepLongest`.
+- `q75`, `q90` and `q95` call the corresponding ordinary pandas quantiles.
+  They do not accept overlap weights.
+- `deteriorate(initial, rate, final=False, n_periods=False, n_intervals=1,
+  percentage=False)` returns a list starting at `initial`. For a fractional
+  rate $r$ and $m$ intervals per period, the per-step rate is
+  $(1+r)^{1/m}-1$ and each step multiplies the last value by one minus
+  that rate. `percentage=True` divides the input rate by 100. Use a
+  positive `n_periods` to bound the calculation; a threshold alone may
+  never be crossed if the series does not decrease.

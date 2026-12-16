@@ -1,0 +1,93 @@
+/*-- scss:defaults --*/
+$font-size-root: 95%;
+$body-color: #293e50;
+$headings-color: #143550;
+$headings-font-weight: 600;
+$h1-font-size: 1.85rem;
+$h2-font-size: 1.4rem;
+$h3-font-size: 1.16rem;
+$primary: #006a79;
+$link-color: #006575;
+$sidebar-bg: #f5f8fa;
+$border-color: #dce5eb;
+$code-bg: #f4f7fa;
+$code-color: #204e72;
+
+/*-- scss:rules --*/
+#quarto-sidebar {
+  .sidebar-title {
+    font-weight: 700;
+    color: $headings-color;
+  }
+
+  .sidebar-item-container {
+    padding-block: 0.2rem;
+  }
+
+  .sidebar-item-section > .sidebar-item-container {
+    margin-top: 0.7rem;
+    color: $headings-color;
+    font-weight: 600;
+  }
+
+  a.sidebar-link.active {
+    font-weight: 600;
+    color: $primary;
+    box-shadow: -0.55rem 0 $sidebar-bg, -0.72rem 0 $primary;
+  }
+}
+
+main {
+  h2 {
+    margin-top: 1.65rem;
+  }
+
+  a {
+    text-underline-offset: 0.16em;
+  }
+
+  .table {
+    font-size: 0.95rem;
+    --bs-table-color: #{$body-color};
+    --bs-table-border-color: #{$border-color};
+  }
+
+  .table thead th {
+    background: $sidebar-bg;
+    color: $headings-color;
+  }
+
+  div.sourceCode {
+    border: 1px solid $border-color;
+    border-radius: 0.4rem;
+  }
+}
+
+.project-owner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.8rem 1.6rem;
+  padding: 1.1rem 1.4rem;
+  background: $headings-color;
+  border-radius: 0.4rem;
+  color: white;
+  font-size: 0.95rem;
+
+  p {
+    margin: 0;
+  }
+
+  a {
+    color: inherit;
+  }
+}
+
+.project-links p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.35rem;
+  margin-top: 1rem;
+  font-weight: 600;
+}
