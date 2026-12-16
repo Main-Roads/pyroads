@@ -68,7 +68,7 @@ The [worked example](merge-math.qmd#worked-example) calculates both answers.
 
 ## How to use this guide
 
-This guide covers **pyroads 0.10.0 (development)**. Start with
+This guide covers **pyroads 0.10.0**. Start with
 [installation](installation.qmd) and [linear referencing](getting-started.qmd).
 The road examples use synthetic data, so you do not need a live road network or GIS.
 Run the Python blocks on each page in order, starting with a fresh session
