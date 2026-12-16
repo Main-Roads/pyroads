@@ -4,6 +4,8 @@
 linear road-asset data. It consolidates the former `segmenter`,
 `homogeneous-segmentation`, and `merge-segments` projects behind one package.
 
+**[Read the pyroads documentation](https://main-roads.github.io/pyroads/)**
+
 ## Installation
 
 pyroads is distributed through [GitHub Releases](https://github.com/Main-Roads/pyroads/releases),
