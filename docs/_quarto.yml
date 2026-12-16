@@ -4,6 +4,7 @@ project:
 
 website:
   title: "pyroads"
+  site-url: https://main-roads.github.io/pyroads/
   description: "Analyse road assets by linear position with pandas and Polars."
   page-navigation: true
   search: true

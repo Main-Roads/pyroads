@@ -179,3 +179,7 @@ The source pages are `.qmd` files. Examples are displayed as ordinary
 code blocks so rendering does not execute Python, query a live service
 or require Jupyter. Rendered HTML goes to `docs/_site/`. Rendering is
 local and does not publish anything.
+
+Every push to `main` runs the **Deploy documentation** workflow. It renders
+the site and publishes `docs/_site/` to [GitHub Pages](https://main-roads.github.io/pyroads/).
+Commit the sources, not the rendered files.
